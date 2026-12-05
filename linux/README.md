@@ -153,6 +153,8 @@ devices on cables it uses the first whose OpenDisplay app accepts, says which,
 and stays with that one while it is on the cable (once it has been unplugged
 for 10 seconds, the next device that connects takes over). `od-sender list` shows
 devices on a cable with their UDID; `--to usb:<UDID>` picks one of several.
+While the device is locked or its app is closed the sender asks again every
+2 seconds at most, so the display is back about 2 seconds after it wakes.
 `systemctl --user enable --now od-sender@usb.service` starts it on login; for
 one device, escaping the UDID is recommended (systemd turns `-` into `/`;
 an unescaped one also works, since a UDID never contains `/`):

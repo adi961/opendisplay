@@ -658,6 +658,17 @@ impl Default for Backoff {
 }
 
 impl Backoff {
+    /// For a device on a USB cable: a dial there is a question to usbmuxd on
+    /// this machine, cheap enough to ask every 2 s, so the display is back
+    /// 2 s after the device wakes or its app opens.
+    pub fn cable() -> Self {
+        Self::new(
+            Duration::from_millis(500),
+            Duration::from_secs(2),
+            Duration::from_secs(30),
+        )
+    }
+
     pub fn new(min: Duration, max: Duration, healthy: Duration) -> Self {
         Self {
             min,
@@ -827,7 +838,11 @@ pub async fn run(
     let mut shutdown = shutdown_signal()?;
     backend.set_cursor_visible(opts.cursor != CursorMode::Off);
     let mut losses = LossBudget::default();
-    let mut backoff = Backoff::default();
+    let mut backoff = if opts.cable {
+        Backoff::cable()
+    } else {
+        Backoff::default()
+    };
     if let Some(id) = &opts.receiver_id {
         if let Some(held) = pre_dial_conflict(backend, id, opts.position)? {
             anyhow::bail!("{held} for {}; stop it first", opts.receiver_name);
@@ -928,7 +943,8 @@ pub async fn run(
                     debug!("dial {endpoint}: {msg}");
                 } else {
                     warn!(
-                        "dial {endpoint}: {msg}; retrying (every 10 s at most), repeats of this error at debug level"
+                        "dial {endpoint}: {msg}; retrying (every {} s at most), repeats of this error at debug level",
+                        backoff.max.as_secs()
                     );
                 }
                 last_failure = Some(msg);
@@ -1346,7 +1362,13 @@ async fn session<S: AsyncRead + AsyncWrite + Unpin>(
                     }
                     SenderAction::Proximity(_) => {}
                     SenderAction::Stats(v) => info!("PHONE-STATS {v}"),
-                    SenderAction::ReceiverSleeping => info!("receiver sleeping"),
+                    SenderAction::ReceiverSleeping => {
+                        // The device locked and nobody sees the display: it
+                        // goes now, not when the receiver gets to closing
+                        // the connection. The redial brings it back.
+                        info!("receiver sleeping; its display goes until it is back");
+                        return Ok(SessionEnd::Ended);
+                    }
                     SenderAction::ReceiverClosing => return Ok(SessionEnd::ReceiverClosed),
                     SenderAction::Close(reason) => {
                         warn!("closing: {reason:?}");
@@ -2349,6 +2371,87 @@ mod tests {
             "{:?}",
             shared.entries()
         );
+    }
+
+    /// `sleeping` ends the session at once, though the receiver still holds
+    /// the connection open, and the display is closed.
+    #[tokio::test]
+    async fn a_sleeping_receiver_loses_its_display_at_once() {
+        let (hello, name) = test_hello("sl");
+        let shared = Shared::default();
+        let (sender_io, mut receiver_io) = tokio::io::duplex(1 << 16);
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        let mut backend = FakeBackend(shared.clone());
+        let task = tokio::spawn(async move {
+            let mut budget = LossBudget::default();
+            session(
+                sender_io,
+                &mut backend,
+                &opts(),
+                Instant::now(),
+                shutdown_rx,
+                &mut budget,
+                None,
+            )
+            .await
+        });
+        let mut rx = ReceiverSession::new(ReceiverConfig::new(hello));
+        let rx_now = || Now::new(Duration::from_secs(1), 1e6);
+        for a in rx.handle(rx_now(), ReceiverEvent::Connected) {
+            if let ReceiverAction::Send(b) = a {
+                receiver_io.write_all(&b).await.unwrap();
+            }
+        }
+        let mut buf = vec![0u8; 1 << 16];
+        loop {
+            let n = tokio::time::timeout(Duration::from_secs(5), receiver_io.read(&mut buf))
+                .await
+                .expect("no streamConfig")
+                .unwrap();
+            let acts = rx.handle(rx_now(), ReceiverEvent::Bytes(&buf[..n]));
+            if acts
+                .iter()
+                .any(|a| matches!(a, ReceiverAction::StreamConfig(_)))
+            {
+                break;
+            }
+        }
+        if let ReceiverAction::Send(b) =
+            rx.control(&opendisplay_proto::control::ControlMessage::Sleeping)
+        {
+            receiver_io.write_all(&b).await.unwrap();
+        }
+        // `receiver_io` stays open: only the message can end the session.
+        let began = Instant::now();
+        let end = tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("sleeping did not end the session")
+            .unwrap()
+            .unwrap();
+        assert!(
+            began.elapsed() < Duration::from_millis(800),
+            "took {:?}",
+            began.elapsed()
+        );
+        forget_lock(&name);
+        assert_eq!(end, SessionEnd::Ended, "ended, to be dialed again");
+        assert!(
+            shared.entries().iter().any(|l| l.starts_with("close")),
+            "{:?}",
+            shared.entries()
+        );
+    }
+
+    #[test]
+    fn a_cable_is_redialed_every_two_seconds_at_most() {
+        let mut cable = Backoff::cable();
+        let delays: Vec<u64> = (0..5)
+            .map(|_| cable.delay(None).as_millis() as u64)
+            .collect();
+        assert_eq!(delays, [500, 1000, 2000, 2000, 2000]);
+        let mut network = Backoff::default();
+        let last = (0..8).map(|_| network.delay(None)).last().unwrap();
+        assert_eq!(last, Duration::from_secs(10));
     }
 
     #[tokio::test]
