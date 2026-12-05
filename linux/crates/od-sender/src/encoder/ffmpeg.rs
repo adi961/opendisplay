@@ -1,5 +1,7 @@
-//! H.264 through the system FFmpeg: libx264 in software, or a V4L2 mem2mem
-//! hardware encoder. Capture hands us 4-byte RGB pixels in the compositor's
+//! H.264 through the system FFmpeg: libx264 in software, a V4L2 mem2mem
+//! hardware encoder, or VA-API on an Intel or AMD GPU ([`Vaapi`]: the
+//! converted frame is uploaded to the GPU and encoded there). Capture hands
+//! us 4-byte RGB pixels in the compositor's
 //! byte order ([`PixelFormat`]); swscale converts them to the encoder's
 //! 4:2:0 format with BT.709 limited-range coefficients, which the
 //! stream's VUI announces so the receiver converts back the same way
@@ -24,10 +26,100 @@ use crate::backend::PixelFormat;
 pub enum Kind {
     X264,
     V4l2m2m,
+    Vaapi,
+}
+
+/// The GPU side of a VA-API encoder: the device and the pool of GPU frames
+/// that converted frames are uploaded into.
+struct Vaapi {
+    device: *mut ff::ffi::AVBufferRef,
+    frames: *mut ff::ffi::AVBufferRef,
+}
+
+// SAFETY: the two references are owned by this value alone and FFmpeg's buffer
+// reference counts are thread-safe; the encoder uses them from one thread at a
+// time.
+unsafe impl Send for Vaapi {}
+
+impl Vaapi {
+    /// Open the default render node and a pool of NV12 frames of this size.
+    fn open(width: u32, height: u32) -> Result<Self> {
+        let mut device = std::ptr::null_mut();
+        // SAFETY: plain FFI; on success `device` is a new reference we own.
+        let r = unsafe {
+            ff::ffi::av_hwdevice_ctx_create(
+                &mut device,
+                ff::ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_VAAPI,
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if r < 0 {
+            bail!("no VA-API device: {}", ff::Error::from(r));
+        }
+        // From here `this` owns what was created, so an early return frees it.
+        let mut this = Self {
+            device,
+            frames: std::ptr::null_mut(),
+        };
+        // SAFETY: `device` is valid; the new frames context is ours, and its
+        // fields are written before it is initialised, as FFmpeg asks.
+        unsafe {
+            this.frames = ff::ffi::av_hwframe_ctx_alloc(this.device);
+            if this.frames.is_null() {
+                bail!("av_hwframe_ctx_alloc failed");
+            }
+            let ctx = (*this.frames).data as *mut ff::ffi::AVHWFramesContext;
+            (*ctx).format = Pixel::VAAPI.into();
+            (*ctx).sw_format = Pixel::NV12.into();
+            (*ctx).width = width as i32;
+            (*ctx).height = height as i32;
+            // The encoder holds a few frames as references.
+            (*ctx).initial_pool_size = 8;
+            let r = ff::ffi::av_hwframe_ctx_init(this.frames);
+            if r < 0 {
+                bail!("VA-API frames at {width}x{height}: {}", ff::Error::from(r));
+            }
+        }
+        Ok(this)
+    }
+
+    /// Copy a converted frame to the GPU; the returned frame carries its
+    /// colour description.
+    fn upload(&self, yuv: &ff::frame::Video) -> Result<ff::frame::Video> {
+        let mut gpu = ff::frame::Video::empty();
+        // SAFETY: `frames` is an initialised frames context; both frames are
+        // valid, and `gpu` gets its buffer from the pool before the copy.
+        unsafe {
+            let r = ff::ffi::av_hwframe_get_buffer(self.frames, gpu.as_mut_ptr(), 0);
+            if r < 0 {
+                bail!("no free VA-API frame: {}", ff::Error::from(r));
+            }
+            let r = ff::ffi::av_hwframe_transfer_data(gpu.as_mut_ptr(), yuv.as_ptr(), 0);
+            if r < 0 {
+                bail!("upload to the GPU: {}", ff::Error::from(r));
+            }
+            ff::ffi::av_frame_copy_props(gpu.as_mut_ptr(), yuv.as_ptr());
+        }
+        Ok(gpu)
+    }
+}
+
+impl Drop for Vaapi {
+    fn drop(&mut self) {
+        // SAFETY: each is null or a reference we own; unref takes either.
+        unsafe {
+            ff::ffi::av_buffer_unref(&mut self.frames);
+            ff::ffi::av_buffer_unref(&mut self.device);
+        }
+    }
 }
 
 pub struct FfmpegEncoder {
     enc: ff::encoder::Video,
+    /// Declared after `enc`: the encoder is closed before its GPU frames go.
+    vaapi: Option<Vaapi>,
     convert: Converter,
     yuv: ff::frame::Video,
     pts: i64,
@@ -53,21 +145,51 @@ fn init() {
 impl FfmpegEncoder {
     /// `width`/`height` are already even.
     pub fn new(kind: Kind, width: u32, height: u32, s: EncoderSettings) -> Result<Self> {
+        if kind != Kind::Vaapi {
+            return Self::open(kind, width, height, s, false);
+        }
+        // Intel's low-power encoder first: it runs in the GPU's fixed
+        // hardware, with less delay and less load. Older GPUs and AMD have
+        // only the full encoder.
+        Self::open(kind, width, height, s, true)
+            .or_else(|low| Self::open(kind, width, height, s, false).context(low))
+    }
+
+    fn open(
+        kind: Kind,
+        width: u32,
+        height: u32,
+        s: EncoderSettings,
+        low_power: bool,
+    ) -> Result<Self> {
         init();
         let name = match kind {
             Kind::X264 => "libx264",
             Kind::V4l2m2m => "h264_v4l2m2m",
+            Kind::Vaapi => "h264_vaapi",
         };
         let codec = ff::encoder::find_by_name(name)
             .ok_or_else(|| anyhow!("this FFmpeg build has no {name}"))?;
         let format = pick_format(&codec, kind);
+        let vaapi = (kind == Kind::Vaapi)
+            .then(|| Vaapi::open(width, height))
+            .transpose()?;
 
         let mut v = ff::codec::context::Context::new_with_codec(codec)
             .encoder()
             .video()?;
         v.set_width(width);
         v.set_height(height);
-        v.set_format(format);
+        v.set_format(if vaapi.is_some() {
+            Pixel::VAAPI
+        } else {
+            format
+        });
+        if let Some(gpu) = &vaapi {
+            // SAFETY: a field write on a context we own and have not opened;
+            // the context takes its own reference to the frames.
+            unsafe { (*v.as_mut_ptr()).hw_frames_ctx = ff::ffi::av_buffer_ref(gpu.frames) };
+        }
         v.set_time_base((1, 1_000_000));
         let fps = s.max_fps.round().max(1.0) as i32;
         v.set_frame_rate(Some((fps, 1)));
@@ -110,6 +232,20 @@ impl FfmpegEncoder {
                 // forced on demand anyway.
                 v.set_gop(32_767);
             }
+            Kind::Vaapi => {
+                // A constant rate with half a second of buffer: the GPU holds
+                // motion to the bitrate. One frame in, one packet out.
+                v.set_bit_rate(s.bitrate_bps as usize);
+                v.set_max_bit_rate(s.bitrate_bps as usize);
+                // SAFETY: plain field write on a context we own and have not opened.
+                unsafe { (*v.as_mut_ptr()).rc_buffer_size = (s.bitrate_bps / 2) as i32 };
+                v.set_gop(32_767);
+                opts.set("rc_mode", "CBR");
+                opts.set("async_depth", "1");
+                if low_power {
+                    opts.set("low_power", "1");
+                }
+            }
         }
         let enc = v
             .open_with(opts)
@@ -121,6 +257,7 @@ impl FfmpegEncoder {
 
         Ok(Self {
             enc,
+            vaapi,
             convert,
             yuv,
             pts: 0,
@@ -197,7 +334,14 @@ impl FfmpegEncoder {
         } else {
             ff::picture::Type::None
         });
-        self.enc.send_frame(frame).context("send_frame")?;
+        match &self.vaapi {
+            Some(gpu) => {
+                let on_gpu = gpu.upload(frame)?;
+                self.enc.send_frame(&on_gpu)
+            }
+            None => self.enc.send_frame(frame),
+        }
+        .context("send_frame")?;
         self.in_flight.push_back((self.pts, captured_at, t0));
         // 1/60 s apart in the time base; the encoder only needs monotonic pts.
         self.pts += 16_667;
@@ -265,8 +409,11 @@ impl FfmpegEncoder {
 }
 
 /// x264 wants planar I420; V4L2 encoders usually take NV12 and sometimes
-/// only that.
+/// only that. VA-API takes GPU frames, which we fill from NV12.
 fn pick_format(codec: &ff::Codec, kind: Kind) -> Pixel {
+    if kind == Kind::Vaapi {
+        return Pixel::NV12;
+    }
     let listed: Vec<Pixel> = codec
         .video()
         .ok()
@@ -276,6 +423,7 @@ fn pick_format(codec: &ff::Codec, kind: Kind) -> Pixel {
     let prefs: &[Pixel] = match kind {
         Kind::X264 => &[Pixel::YUV420P, Pixel::NV12],
         Kind::V4l2m2m => &[Pixel::NV12, Pixel::YUV420P],
+        Kind::Vaapi => unreachable!("returned above"),
     };
     prefs
         .iter()

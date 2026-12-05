@@ -5,12 +5,13 @@
 //!    (`h264_v4l2m2m`): Raspberry Pi, Rockchip, and Asahi's AVE once a
 //!    driver ships. Never auto-selected unless a device accepts the session;
 //!    skipped without asking FFmpeg when no `/dev/video*` node is one.
-//! 2. `x264` — libx264 through FFmpeg, `tune=zerolatency`. The software
+//! 2. `vaapi` — an Intel or AMD GPU through FFmpeg (`h264_vaapi`), Intel's
+//!    low-power encoder first. Frames are converted on the CPU and uploaded;
+//!    capture straight into GPU buffers is the next step.
+//! 3. `x264` — libx264 through FFmpeg, `tune=zerolatency`. The software
 //!    default: several times faster than OpenH264 on the same cores.
-//! 3. `openh264` — compiled in, so it works even where the system FFmpeg was
+//! 4. `openh264` — compiled in, so it works even where the system FFmpeg was
 //!    built without libx264 (Fedora's `ffmpeg-free`).
-//!
-//! VA-API (Intel/AMD) slots in as another FFmpeg backend ahead of x264.
 
 mod convert;
 mod ffmpeg;
@@ -32,9 +33,10 @@ use crate::backend::{Frame, FrameBuf};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum Backend {
-    /// First that opens: v4l2m2m, x264, openh264.
+    /// First that opens: v4l2m2m, vaapi, x264, openh264.
     Auto,
     V4l2m2m,
+    Vaapi,
     X264,
     Openh264,
 }
@@ -51,6 +53,7 @@ impl Backend {
         match self {
             Backend::Auto => "auto",
             Backend::V4l2m2m => "V4L2 M2M (hardware)",
+            Backend::Vaapi => "VA-API (hardware)",
             Backend::X264 => "x264",
             Backend::Openh264 => "OpenH264",
         }
@@ -92,8 +95,14 @@ impl Encoder {
     pub fn new(width: u32, height: u32, s: EncoderSettings) -> Result<Self> {
         let (width, height) = (width & !1, height & !1);
         let order: &[Backend] = match s.backend {
-            Backend::Auto => &[Backend::V4l2m2m, Backend::X264, Backend::Openh264],
+            Backend::Auto => &[
+                Backend::V4l2m2m,
+                Backend::Vaapi,
+                Backend::X264,
+                Backend::Openh264,
+            ],
             Backend::V4l2m2m => &[Backend::V4l2m2m],
+            Backend::Vaapi => &[Backend::Vaapi],
             Backend::X264 => &[Backend::X264],
             Backend::Openh264 => &[Backend::Openh264],
         };
@@ -111,6 +120,8 @@ impl Encoder {
                     ffmpeg::FfmpegEncoder::new(ffmpeg::Kind::V4l2m2m, width, height, s)
                         .map(Imp::Ffmpeg)
                 }
+                Backend::Vaapi => ffmpeg::FfmpegEncoder::new(ffmpeg::Kind::Vaapi, width, height, s)
+                    .map(Imp::Ffmpeg),
                 Backend::X264 => ffmpeg::FfmpegEncoder::new(ffmpeg::Kind::X264, width, height, s)
                     .map(Imp::Ffmpeg),
                 Backend::Openh264 => openh264::OpenH264Encoder::new(width, height, s)
