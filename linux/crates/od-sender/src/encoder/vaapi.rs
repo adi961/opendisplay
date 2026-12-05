@@ -49,9 +49,11 @@ impl Upload {
     }
 }
 
-/// What the conversion makes of a captured picture: NV12 in BT.709 limited
-/// range, as the stream's VUI announces and the CPU conversion produces.
-const CONVERSION: &std::ffi::CStr = c"format=nv12:mode=fast:out_color_matrix=bt709:out_range=limited:out_color_primaries=bt709:out_color_transfer=bt709";
+/// What the conversion makes of a captured picture: NV12 with the BT.709
+/// matrix in limited range, as the stream's VUI announces and the CPU
+/// conversion produces. Primaries and transfer are the input's (sRGB), so
+/// neither is converted.
+const CONVERSION: &std::ffi::CStr = c"format=nv12:mode=fast:out_color_matrix=bt709:out_range=limited:out_color_primaries=bt709:out_color_transfer=iec61966-2-1";
 
 /// RGB surfaces in, NV12 surfaces out: VA-API's video processor, through
 /// libavfilter's `scale_vaapi` (it does no scaling here).
@@ -179,12 +181,11 @@ impl GpuConvert {
             )?;
             let raw = input.as_mut_ptr();
             (*raw).pts = pts;
-            // What a compositor's picture is: full-range RGB. Primaries and
-            // transfer are named as the output's, so neither is converted.
+            // What a compositor's picture is: full-range sRGB.
             (*raw).colorspace = ffi::AVColorSpace::AVCOL_SPC_RGB;
             (*raw).color_range = ffi::AVColorRange::AVCOL_RANGE_JPEG;
             (*raw).color_primaries = ffi::AVColorPrimaries::AVCOL_PRI_BT709;
-            (*raw).color_trc = ffi::AVColorTransferCharacteristic::AVCOL_TRC_BT709;
+            (*raw).color_trc = ffi::AVColorTransferCharacteristic::AVCOL_TRC_IEC61966_2_1;
             check(
                 ffi::av_buffersrc_add_frame_flags(self.source, raw, 0),
                 "handing the frame to the GPU conversion",

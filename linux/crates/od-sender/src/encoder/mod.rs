@@ -298,6 +298,11 @@ mod tests {
         let mut v = ff::frame::Video::empty();
         dec.receive_frame(&mut v).unwrap();
         assert_eq!(v.format(), ff::format::Pixel::YUV420P);
+        // What Apple's receivers read: sRGB's transfer, not BT.709's.
+        assert_eq!(
+            v.color_transfer_characteristic(),
+            ff::util::color::TransferCharacteristic::IEC61966_2_1
+        );
         let at =
             |plane: usize, x: u32, y: u32| v.data(plane)[y as usize * v.stride(plane) + x as usize];
         let (x, y) = (v.width() / 2, v.height() / 2);

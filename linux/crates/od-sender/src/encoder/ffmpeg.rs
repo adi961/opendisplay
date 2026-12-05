@@ -173,9 +173,12 @@ impl FfmpegEncoder {
         let fps = s.max_fps.round().max(1.0) as i32;
         v.set_frame_rate(Some((fps, 1)));
         v.set_max_b_frames(0);
+        // The VUI. The transfer is sRGB's, what a desktop is: a BT.709
+        // transfer makes Apple's receivers lift the shadows, and the picture
+        // looks pale (the Mac sender tags sRGB too, #525).
         v.set_colorspace(color::Space::BT709);
         v.set_color_primaries(color::Primaries::BT709);
-        v.set_color_transfer_characteristic(color::TransferCharacteristic::BT709);
+        v.set_color_transfer_characteristic(color::TransferCharacteristic::IEC61966_2_1);
         v.set_color_range(color::Range::MPEG);
 
         let mut opts = ff::Dictionary::new();
