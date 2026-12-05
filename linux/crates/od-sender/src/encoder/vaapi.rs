@@ -8,14 +8,7 @@ use ff::ffi;
 use ff::format::Pixel;
 use ffmpeg_next as ff;
 
-use crate::gpu::{BufRef, Device, Frames, GpuFrame};
-
-fn check(code: i32, what: &str) -> Result<()> {
-    if code < 0 {
-        bail!("{what}: {}", ff::Error::from(code));
-    }
-    Ok(())
-}
+use crate::gpu::{Device, Frames, GpuFrame, SurfaceKind, check};
 
 /// A pool of NV12 surfaces that converted frames are copied into.
 pub(super) struct Upload {
@@ -68,8 +61,8 @@ pub(super) struct GpuConvert {
     source: *mut ffi::AVFilterContext,
     /// Owned by `graph`.
     sink: *mut ffi::AVFilterContext,
-    /// The pool of the frame the graph was built for.
-    input: BufRef,
+    /// What the graph was built for.
+    input: SurfaceKind,
 }
 
 // SAFETY: the graph and its filters are owned by this value alone and used
@@ -79,7 +72,7 @@ unsafe impl Send for GpuConvert {}
 impl GpuConvert {
     /// A converter for frames like `first`.
     pub(super) fn new(first: &GpuFrame) -> Result<Self> {
-        let input = first.frames()?;
+        let frames = first.frames()?;
         let (width, height) = first.dimensions();
         // SAFETY: plain libavfilter FFI. `this` owns the graph from its
         // allocation on, so an early return frees it and its filters; every
@@ -93,7 +86,7 @@ impl GpuConvert {
                 graph,
                 source: std::ptr::null_mut(),
                 sink: std::ptr::null_mut(),
-                input,
+                input: first.kind()?,
             };
             let filter = |name: &std::ffi::CStr, label: &std::ffi::CStr| {
                 let f = ffi::avfilter_get_by_name(name.as_ptr());
@@ -122,7 +115,7 @@ impl GpuConvert {
             (*par).color_space = ffi::AVColorSpace::AVCOL_SPC_RGB;
             (*par).color_range = ffi::AVColorRange::AVCOL_RANGE_JPEG;
             // The source takes its own reference to the frames context.
-            (*par).hw_frames_ctx = this.input.as_ptr();
+            (*par).hw_frames_ctx = frames.as_ptr();
             let r = ffi::av_buffersrc_parameters_set(this.source, par);
             ffi::av_free(par.cast());
             check(r, "av_buffersrc_parameters_set")?;
@@ -167,19 +160,9 @@ impl GpuConvert {
         unsafe { ffi::av_buffersink_get_hw_frames_ctx(self.sink) }
     }
 
-    /// Whether `frame` can go through this graph: the same size and pixel
-    /// layout, on the same device (its pool may be another one: a capture
-    /// restarted for the same output).
+    /// Whether `frame` can go through this graph.
     pub(super) fn takes(&self, frame: &GpuFrame) -> bool {
-        let layout = |f: &BufRef| {
-            // SAFETY: a frames reference points to an AVHWFramesContext.
-            let ctx = unsafe { &*((*f.as_ptr()).data as *const ffi::AVHWFramesContext) };
-            (ctx.sw_format, ctx.width, ctx.height)
-        };
-        frame.shares_device_with(&self.input)
-            && frame
-                .frames()
-                .is_ok_and(|f| layout(&f) == layout(&self.input))
+        frame.kind().is_ok_and(|kind| kind == self.input)
     }
 
     /// Convert one picture. The returned frame has `pts` and the output's

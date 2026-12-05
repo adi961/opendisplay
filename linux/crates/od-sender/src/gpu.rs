@@ -55,12 +55,6 @@ impl BufRef {
     pub(crate) fn as_ptr(&self) -> *mut ffi::AVBufferRef {
         self.0
     }
-
-    /// What the reference points to; equal for two references to one buffer.
-    fn target(&self) -> *const u8 {
-        // SAFETY: `self.0` is a valid reference for our lifetime.
-        unsafe { (*self.0).data }
-    }
 }
 
 impl Clone for BufRef {
@@ -77,7 +71,8 @@ impl Drop for BufRef {
     }
 }
 
-fn check(code: i32, what: &str) -> Result<()> {
+/// An FFmpeg return code as a `Result`; `what` names the failed step.
+pub(crate) fn check(code: i32, what: &str) -> Result<()> {
     if code < 0 {
         bail!("{what}: {}", ff::Error::from(code));
     }
@@ -274,15 +269,28 @@ impl GpuFrame {
             .context("the frame has no frames context")
     }
 
-    /// Whether the surface is on the same device as `frames`.
-    pub(crate) fn shares_device_with(&self, frames: &BufRef) -> bool {
-        let device = |f: &BufRef| {
-            // SAFETY: a frames reference points to an AVHWFramesContext.
-            unsafe { (*(f.target() as *const ffi::AVHWFramesContext)).device_ctx }
-        };
-        self.frames()
-            .is_ok_and(|own| device(&own) == device(frames))
+    /// What a converter of this frame is built for. Frames of two pools
+    /// with one kind (a capture restarted for the same output) go through
+    /// the same converter.
+    pub(crate) fn kind(&self) -> Result<SurfaceKind> {
+        let frames = self.frames()?;
+        // SAFETY: a frames reference points to an AVHWFramesContext.
+        let ctx = unsafe { &*((*frames.as_ptr()).data as *const ffi::AVHWFramesContext) };
+        Ok(SurfaceKind {
+            device: ctx.device_ctx as usize,
+            layout: ctx.sw_format,
+            size: (ctx.width, ctx.height),
+        })
     }
+}
+
+/// The device (by the address of its context), pixel layout and size of a
+/// pool's surfaces.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SurfaceKind {
+    device: usize,
+    layout: ffi::AVPixelFormat,
+    size: (i32, i32),
 }
 
 /// The render node of the DRM device `dev` (the `dev_t` of a render node or

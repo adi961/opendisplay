@@ -90,11 +90,12 @@ fn init() {
 impl FfmpegEncoder {
     /// `width`/`height` are already even.
     pub fn new(kind: Kind, width: u32, height: u32, s: EncoderSettings) -> Result<Self> {
-        if kind != Kind::Vaapi {
-            return Self::open(kind, width, height, s, Feed::Memory, false).map_err(|(e, _)| e);
-        }
         init();
-        Self::open_vaapi(width, height, s, Feed::Upload(Upload::open(width, height)?))
+        let feed = match kind {
+            Kind::Vaapi => Feed::Upload(Upload::open(width, height)?),
+            Kind::X264 | Kind::V4l2m2m => Feed::Memory,
+        };
+        Self::with_feed(kind, width, height, s, feed)
     }
 
     /// A VA-API encoder for the GPU frames of one capture (`first` is one of
@@ -102,39 +103,36 @@ impl FfmpegEncoder {
     pub fn for_gpu(first: &GpuFrame, s: EncoderSettings) -> Result<Self> {
         init();
         let (width, height) = first.dimensions();
-        Self::open_vaapi(width, height, s, Feed::Gpu(GpuConvert::new(first)?))
+        let feed = Feed::Gpu(GpuConvert::new(first)?);
+        Self::with_feed(Kind::Vaapi, width, height, s, feed)
     }
 
-    /// Intel's low-power encoder first: it runs in the GPU's fixed hardware,
-    /// with less delay and less load. Older GPUs and AMD have only the full
-    /// encoder.
-    fn open_vaapi(width: u32, height: u32, s: EncoderSettings, feed: Feed) -> Result<Self> {
-        Self::open(Kind::Vaapi, width, height, s, feed, true).or_else(|(low, feed)| {
-            tracing::debug!("VA-API low-power encoder: {low:#}");
-            Self::open(Kind::Vaapi, width, height, s, feed, false).map_err(|(full, _)| full)
-        })
-    }
-
-    /// An error hands `feed` back, for another try with it.
-    fn open(
+    fn with_feed(
         kind: Kind,
         width: u32,
         height: u32,
         s: EncoderSettings,
         feed: Feed,
-        low_power: bool,
-    ) -> Result<Self, (anyhow::Error, Feed)> {
-        match Self::open_codec(kind, width, height, s, &feed, low_power) {
-            Ok((enc, software)) => Ok(Self {
-                enc,
-                feed,
-                software,
-                pts: 0,
-                in_flight: VecDeque::new(),
-                param_sets: Vec::new(),
-            }),
-            Err(e) => Err((e, feed)),
-        }
+    ) -> Result<Self> {
+        let open = |low_power| Self::open_codec(kind, width, height, s, &feed, low_power);
+        let (enc, software) = match kind {
+            // Intel's low-power encoder first: it runs in the GPU's fixed
+            // hardware, with less delay and less load. Older GPUs and AMD
+            // have only the full encoder.
+            Kind::Vaapi => open(true).or_else(|low| {
+                tracing::debug!("VA-API low-power encoder: {low:#}");
+                open(false)
+            })?,
+            Kind::X264 | Kind::V4l2m2m => open(false)?,
+        };
+        Ok(Self {
+            enc,
+            feed,
+            software,
+            pts: 0,
+            in_flight: VecDeque::new(),
+            param_sets: Vec::new(),
+        })
     }
 
     fn open_codec(
@@ -145,7 +143,6 @@ impl FfmpegEncoder {
         feed: &Feed,
         low_power: bool,
     ) -> Result<(ff::encoder::Video, Option<Software>)> {
-        init();
         let name = match kind {
             Kind::X264 => "libx264",
             Kind::V4l2m2m => "h264_v4l2m2m",

@@ -298,7 +298,7 @@ pub fn run(cmd: Dev) -> Result<()> {
             Duration::from_secs_f64(timeout),
             SmokeEncoder {
                 backend: encoder,
-                gpu_capture: encoder.takes_gpu_frames() && !no_gpu_capture,
+                gpu_capture: !no_gpu_capture && encoder::wants_gpu_frames(encoder),
                 save: save.map(std::fs::File::create).transpose()?,
                 open: None,
                 gpu_frames: 0,

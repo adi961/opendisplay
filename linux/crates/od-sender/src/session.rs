@@ -553,7 +553,7 @@ fn build(
     }
     let capture = CaptureOptions {
         cursor: painted,
-        gpu: opts.gpu_capture && opts.encoder.takes_gpu_frames(),
+        gpu: opts.gpu_capture && crate::encoder::wants_gpu_frames(opts.encoder),
     };
     display.start_capture(capture, pipe.sink())?;
     let input = match display.input() {

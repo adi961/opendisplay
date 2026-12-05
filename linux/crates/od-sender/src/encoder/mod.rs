@@ -50,11 +50,29 @@ pub fn v4l2m2m_present() -> bool {
     v4l2::h264_encoder() != v4l2::Presence::Absent
 }
 
+/// Whether capture should deliver GPU frames
+/// ([`crate::backend::CaptureOptions::gpu`]) for an encoder asked for as
+/// `backend`: it may be VA-API, and VA-API encodes H.264 on this machine
+/// (tried once in a run). A GPU that only decodes, or a virtual one, would
+/// else cost every run a display that is built twice.
+pub fn wants_gpu_frames(backend: Backend) -> bool {
+    static VAAPI_ENCODES: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    backend.takes_gpu_frames()
+        && *VAAPI_ENCODES.get_or_init(|| {
+            let small = EncoderSettings {
+                backend: Backend::Vaapi,
+                bitrate_bps: 1_000_000,
+                max_fps: 60.0,
+                threads: 1,
+            };
+            ffmpeg::FfmpegEncoder::new(ffmpeg::Kind::Vaapi, 640, 480, small).is_ok()
+        })
+}
+
 impl Backend {
     /// Whether an encoder asked for as `self` may be the one that reads GPU
-    /// frames ([`Encoder::for_frame`]); capture is then asked for them
-    /// ([`crate::backend::CaptureOptions::gpu`]).
-    pub fn takes_gpu_frames(self) -> bool {
+    /// frames ([`Encoder::for_frame`]).
+    fn takes_gpu_frames(self) -> bool {
         matches!(self, Backend::Auto | Backend::Vaapi)
     }
 
@@ -341,7 +359,8 @@ mod tests {
 
         // Only VA-API reads GPU frames.
         assert!(Encoder::for_frame(&gpu, settings(Backend::X264)).is_err());
-        assert!(!Backend::X264.takes_gpu_frames());
+        assert!(!wants_gpu_frames(Backend::X264));
+        assert!(wants_gpu_frames(Backend::Auto), "VA-API encodes here");
     }
 
     #[test]

@@ -5,15 +5,14 @@
 //! frame into one of a few mapped buffers, which is lent to the encoder as
 //! is (`shm_pool.rs`) and read once by the colour conversion.
 //!
-//! Or into GPU buffers ([`GpuAlloc`]), when the encoder takes them: the
+//! Or into GPU buffers (`gpu_buffers.rs`), when the encoder takes them: the
 //! buffers are VA-API surfaces handed to the compositor as dmabufs, and a
 //! frame goes to the encoder as the surface it is in. Whatever stops that
-//! (no VA-API, a buffer layout the compositor does not render to, a failed
+//! (no VA-API, a buffer layout the compositor does not draw into, a failed
 //! first frame) puts the capture back on `wl_shm` buffers.
 
 use std::collections::HashMap;
 use std::os::fd::AsFd;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -22,24 +21,21 @@ use anyhow::{Context, Result, bail};
 use tracing::{debug, info, warn};
 
 use super::dispatch_with_timeout;
+use super::gpu_buffers::{GpuAlloc, GpuBuffer, Offer};
 use super::shm_pool::{Lease, Mapping, Recycler};
 use crate::backend::capture::CapturePath;
 use crate::backend::{
     CaptureEvent, CaptureOptions, Frame, FrameBuf, FrameSink, PixelFormat, Pixels,
 };
-use crate::gpu::{self, GpuFrame};
-use ffmpeg_next::format::Pixel;
+use crate::gpu::GpuFrame;
 use wayland_client::protocol::{wl_buffer, wl_output, wl_registry, wl_shm, wl_shm_pool};
-use wayland_client::{Connection, Dispatch, EventQueue, QueueHandle, WEnum};
+use wayland_client::{Connection, Dispatch, QueueHandle, WEnum};
 use wayland_protocols::ext::image_capture_source::v1::client::{
     ext_image_capture_source_v1, ext_output_image_capture_source_manager_v1,
 };
 use wayland_protocols::ext::image_copy_capture::v1::client::{
     ext_image_copy_capture_frame_v1, ext_image_copy_capture_manager_v1,
     ext_image_copy_capture_session_v1,
-};
-use wayland_protocols::wp::linux_dmabuf::zv1::client::{
-    zwp_linux_buffer_params_v1, zwp_linux_dmabuf_v1,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -136,21 +132,6 @@ impl Drop for ShmBuffer {
     }
 }
 
-/// One VA-API surface the compositor writes into, as its `wl_buffer`.
-struct GpuBuffer {
-    surface: ffmpeg_next::frame::Video,
-    buffer: wl_buffer::WlBuffer,
-    width: u32,
-    height: u32,
-}
-
-impl Drop for GpuBuffer {
-    /// A frame lent out keeps its own reference to the surface.
-    fn drop(&mut self) {
-        self.buffer.destroy();
-    }
-}
-
 enum Buffer {
     Shm(ShmBuffer),
     Gpu(GpuBuffer),
@@ -172,178 +153,18 @@ impl Buffer {
     }
 }
 
-/// DRM fourccs a compositor captures in, with FFmpeg's name for each, in
-/// order of preference (`XR24`, `AR24`, `XB24`, `AB24`).
-const GPU_LAYOUTS: [(u32, Pixel); 4] = [
-    (0x3432_5258, Pixel::BGRZ),
-    (0x3432_5241, Pixel::BGRA),
-    (0x3432_4258, Pixel::RGBZ),
-    (0x3432_4241, Pixel::RGBA),
-];
-
-/// The first layout of [`GPU_LAYOUTS`] among the fourccs a session offers.
-fn pick_gpu_layout(offered: &[(u32, Vec<u64>)]) -> Option<(u32, Pixel)> {
-    GPU_LAYOUTS
-        .into_iter()
-        .find(|(fourcc, _)| offered.iter().any(|(f, _)| f == fourcc))
-}
-
-/// Whether a session takes dmabufs of this fourcc and modifier.
-fn session_takes(offered: &[(u32, Vec<u64>)], fourcc: u32, modifier: u64) -> bool {
-    offered
-        .iter()
-        .any(|(f, modifiers)| *f == fourcc && modifiers.contains(&modifier))
-}
-
-/// Makes the capture's GPU buffers: VA-API surfaces on the compositor's GPU.
-struct GpuAlloc {
-    dmabuf: zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1,
-    device: gpu::Device,
-    node: PathBuf,
-    fourcc: u32,
-    layout: Pixel,
-    /// The pool for the current buffer size.
-    frames: Option<(gpu::Frames, (u32, u32))>,
-}
-
-impl GpuAlloc {
-    /// For a described session; errs with the reason GPU buffers cannot be
-    /// used for it.
-    fn for_session(st: &State) -> Result<Self> {
-        if gpu::gave_up() {
-            bail!("GPU frames failed earlier in this run");
-        }
-        let dmabuf = st
-            .dmabuf
-            .clone()
-            .context("the compositor has no zwp_linux_dmabuf_v1 version 3")?;
-        let dev = st
-            .session
-            .dmabuf_device
-            .context("the capture session takes no dmabufs")?;
-        let (fourcc, layout) = pick_gpu_layout(&st.session.dmabuf_formats)
-            .context("the capture session takes no 4-byte RGB dmabufs")?;
-        let node = gpu::render_node(dev).context("the compositor's GPU has no render node")?;
-        let device = gpu::Device::open(Some(&node))?;
-        Ok(Self {
-            dmabuf,
-            device,
-            node,
-            fourcc,
-            layout,
-            frames: None,
-        })
-    }
-
-    /// A buffer of the session's current size. Waits for the compositor's
-    /// answer, so a buffer it cannot use is an error here and not a failed
-    /// frame later.
-    fn buffer(
-        &mut self,
-        conn: &Connection,
-        queue: &mut EventQueue<State>,
-        st: &mut State,
-    ) -> Result<GpuBuffer> {
-        let (width, height) = (st.session.width, st.session.height);
-        if width % 2 != 0 || height % 2 != 0 {
-            // 4:2:0 needs even sizes; the memory path crops, the GPU would
-            // have to rescale.
-            bail!("{width}x{height} is not an even size");
-        }
-        let fresh = self
-            .frames
-            .as_ref()
-            .is_none_or(|(_, size)| *size != (width, height));
-        if fresh {
-            let frames = gpu::Frames::new(&self.device, self.layout, width, height, 0)?;
-            self.frames = Some((frames, (width, height)));
-        }
-        let (frames, _) = self.frames.as_ref().expect("set above");
-        let surface = frames.alloc()?;
-        let exported = gpu::export(&surface)?;
-        if exported.format != self.fourcc {
-            bail!(
-                "the GPU made a {:#x} surface for {:?}",
-                exported.format,
-                self.layout
-            );
-        }
-        if !session_takes(
-            &st.session.dmabuf_formats,
-            exported.format,
-            exported.modifier,
-        ) {
-            bail!(
-                "the compositor does not render to {:?} buffers with modifier {:#x}",
-                self.layout,
-                exported.modifier
-            );
-        }
-        let qh = queue.handle();
-        let params = self.dmabuf.create_params(&qh, ());
-        for (i, p) in exported.planes.iter().enumerate() {
-            params.add(
-                p.fd.as_fd(),
-                i as u32,
-                p.offset,
-                p.stride,
-                (exported.modifier >> 32) as u32,
-                exported.modifier as u32,
-            );
-        }
-        st.created = None;
-        params.create(
-            width as i32,
-            height as i32,
-            exported.format,
-            zwp_linux_buffer_params_v1::Flags::empty(),
-        );
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while st.created.is_none() && Instant::now() < deadline {
-            dispatch_with_timeout(conn, queue, st, Duration::from_millis(100))?;
-        }
-        params.destroy();
-        let buffer = st
-            .created
-            .take()
-            .flatten()
-            .context("the compositor refused the GPU buffer")?;
-        if fresh {
-            info!(
-                "capturing into GPU buffers on {}: {:?}, modifier {:#x}",
-                self.node.display(),
-                self.layout,
-                exported.modifier
-            );
-        }
-        Ok(GpuBuffer {
-            surface,
-            buffer,
-            width,
-            height,
-        })
-    }
-}
-
 #[derive(Default)]
 struct SessionInfo {
     width: u32,
     height: u32,
     shm_formats: Vec<wl_shm::Format>,
-    /// The `dev_t` of the GPU the session takes dmabufs of.
-    dmabuf_device: Option<u64>,
-    /// The fourccs it takes dmabufs in, each with its modifiers.
-    dmabuf_formats: Vec<(u32, Vec<u64>)>,
+    dmabufs: Offer,
     done: bool,
     stopped: bool,
 }
 
 struct State {
     shm: Option<wl_shm::WlShm>,
-    dmabuf: Option<zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1>,
-    /// The answer to the buffer request in flight: the buffer, or `None`
-    /// when the compositor refused it.
-    created: Option<Option<wl_buffer::WlBuffer>>,
     outputs: HashMap<u32, (wl_output::WlOutput, String)>,
     source_mgr:
         Option<ext_output_image_capture_source_manager_v1::ExtOutputImageCaptureSourceManagerV1>,
@@ -376,10 +197,6 @@ impl Dispatch<wl_registry::WlRegistry, ()> for State {
         {
             match interface.as_str() {
                 "wl_shm" => state.shm = Some(registry.bind(name, 1, qh, ())),
-                // Version 3 has modifiers; 4 adds nothing we use.
-                "zwp_linux_dmabuf_v1" if version >= 3 => {
-                    state.dmabuf = Some(registry.bind(name, 3, qh, ()))
-                }
                 "wl_output" if version >= 4 => {
                     let o: wl_output::WlOutput = registry.bind(name, 4, qh, name);
                     state.outputs.insert(name, (o, String::new()));
@@ -432,14 +249,14 @@ impl Dispatch<ext_image_copy_capture_session_v1::ExtImageCopyCaptureSessionV1, (
                 format: WEnum::Value(f),
             } => state.session.shm_formats.push(f),
             Event::DmabufDevice { device } => {
-                state.session.dmabuf_device = device.try_into().ok().map(u64::from_ne_bytes)
+                state.session.dmabufs.device = device.try_into().ok().map(u64::from_ne_bytes)
             }
             Event::DmabufFormat { format, modifiers } => {
                 let modifiers = modifiers
                     .chunks_exact(8)
                     .map(|m| u64::from_ne_bytes(m.try_into().expect("8 bytes")))
                     .collect();
-                state.session.dmabuf_formats.push((format, modifiers));
+                state.session.dmabufs.formats.push((format, modifiers));
             }
             Event::Done => state.session.done = true,
             Event::Stopped => state.session.stopped = true,
@@ -477,28 +294,6 @@ impl Dispatch<ext_image_copy_capture_frame_v1::ExtImageCopyCaptureFrameV1, ()> f
     }
 }
 
-impl Dispatch<zwp_linux_buffer_params_v1::ZwpLinuxBufferParamsV1, ()> for State {
-    fn event(
-        state: &mut Self,
-        _: &zwp_linux_buffer_params_v1::ZwpLinuxBufferParamsV1,
-        event: zwp_linux_buffer_params_v1::Event,
-        _: &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-        use zwp_linux_buffer_params_v1::Event;
-        match event {
-            Event::Created { buffer } => state.created = Some(Some(buffer)),
-            Event::Failed => state.created = Some(None),
-            _ => {}
-        }
-    }
-
-    wayland_client::event_created_child!(State, zwp_linux_buffer_params_v1::ZwpLinuxBufferParamsV1, [
-        zwp_linux_buffer_params_v1::EVT_CREATED_OPCODE => (wl_buffer::WlBuffer, ()),
-    ]);
-}
-
 macro_rules! noop_dispatch {
     ($($t:ty),*) => {$(
         impl Dispatch<$t, ()> for State {
@@ -510,7 +305,6 @@ noop_dispatch!(
     wl_shm::WlShm,
     wl_shm_pool::WlShmPool,
     wl_buffer::WlBuffer,
-    zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1,
     ext_output_image_capture_source_manager_v1::ExtOutputImageCaptureSourceManagerV1,
     ext_image_capture_source_v1::ExtImageCaptureSourceV1,
     ext_image_copy_capture_manager_v1::ExtImageCopyCaptureManagerV1
@@ -680,8 +474,6 @@ pub fn capture_ext(
     conn.display().get_registry(&qh, ());
     let mut st = State {
         shm: None,
-        dmabuf: None,
-        created: None,
         outputs: HashMap::new(),
         source_mgr: None,
         capture_mgr: None,
@@ -751,7 +543,7 @@ pub fn capture_ext(
         st.session.width, st.session.height, st.session.shm_formats
     );
     let mut gpu = if opts.gpu {
-        GpuAlloc::for_session(&st)
+        GpuAlloc::new(&conn, &st.session.dmabufs)
             .inspect_err(|e| info!("capturing into memory buffers: {e:#}"))
             .ok()
     } else {
@@ -762,6 +554,14 @@ pub fn capture_ext(
     let mut gpu_proven = false;
 
     let recycler = Recycler::default();
+    // Leave the GPU buffers for good: the loop allocates memory buffers next.
+    let to_memory = |gpu: &mut Option<GpuAlloc>, st: &mut State, why: &str| {
+        warn!("capturing into memory buffers from now on: {why}");
+        *gpu = None;
+        recycler.reset();
+        st.buffers.clear();
+        st.attached = None;
+    };
     let start = Instant::now();
     let mut first_frame: Option<Duration> = None;
     let mut last_ready = start;
@@ -781,13 +581,11 @@ pub fn capture_ext(
                 Some(i) => i,
                 None if st.buffers.len() < MAX_BUFFERS => {
                     if let Some(alloc) = gpu.as_mut() {
-                        match alloc.buffer(&conn, &mut queue, &mut st) {
+                        let (width, height) = (st.session.width, st.session.height);
+                        match alloc.buffer(&st.session.dmabufs, width, height) {
                             Ok(b) => st.buffers.push(Buffer::Gpu(b)),
                             Err(e) => {
-                                warn!("capturing into memory buffers from now on: {e:#}");
-                                gpu = None;
-                                recycler.reset();
-                                st.buffers.clear();
+                                to_memory(&mut gpu, &mut st, &format!("{e:#}"));
                                 continue;
                             }
                         }
@@ -888,11 +686,7 @@ pub fn capture_ext(
             }
             let after = after_failure(reason);
             if gpu.is_some() && !gpu_proven && after != AfterFailure::EndSession {
-                warn!("the compositor fills no GPU buffer; capturing into memory buffers");
-                gpu = None;
-                recycler.reset();
-                st.buffers.clear();
-                st.attached = None;
+                to_memory(&mut gpu, &mut st, "the compositor fills no GPU buffer");
                 continue;
             }
             match after {
@@ -990,23 +784,6 @@ mod tests {
         assert!(!may_create_frame(&s, true));
         s.stopped = true;
         assert!(!may_create_frame(&s, false));
-    }
-
-    #[test]
-    fn the_gpu_layout_follows_what_the_session_takes() {
-        const XR24: u32 = 0x3432_5258;
-        const AB24: u32 = 0x3432_4241;
-        const NV12: u32 = 0x3231_564e;
-        let offered = vec![(NV12, vec![0]), (AB24, vec![0, 7]), (XR24, vec![7])];
-        assert_eq!(pick_gpu_layout(&offered), Some((XR24, Pixel::BGRZ)));
-        assert_eq!(pick_gpu_layout(&offered[..2]), Some((AB24, Pixel::RGBA)));
-        assert_eq!(pick_gpu_layout(&offered[..1]), None);
-        assert!(session_takes(&offered, XR24, 7));
-        assert!(
-            !session_takes(&offered, XR24, 0),
-            "a modifier of another format"
-        );
-        assert!(!session_takes(&offered, 0x1234, 7));
     }
 
     #[test]
