@@ -13,6 +13,7 @@
 //! encoder = "auto"            # auto | v4l2m2m | vaapi | x264 | openh264
 //! cursor = "auto"            # auto | video | off; true = auto, false = off
 //! capture = "auto"           # auto | ext | wlr (auto: wlr on Hyprland < 0.57)
+//! gpu-capture = true         # false: capture into memory, also for VA-API
 //! tailscale = true           # false: never probe Tailscale peers (#409)
 //!
 //! [receiver."3F2A9C1E-..."]   # id (from `od-sender list`) or Bonjour name
@@ -92,6 +93,7 @@ struct RawConfig {
     encoder: Option<String>,
     cursor: Option<CursorValue>,
     capture: Option<String>,
+    gpu_capture: Option<bool>,
     workspace: Option<String>,
     tailscale: Option<bool>,
     #[serde(default)]
@@ -127,6 +129,9 @@ pub struct Config {
     pub max_fps: Option<f32>,
     pub encoder: Option<encoder::Backend>,
     pub capture: Option<CaptureChoice>,
+    /// Capture into GPU buffers for an encoder that reads them (default:
+    /// yes).
+    pub gpu_capture: Option<bool>,
     pub cursor: Option<CursorMode>,
     /// Try the Tailscale peers when Bonjour finds nothing (default: yes).
     pub tailscale: Option<bool>,
@@ -182,6 +187,7 @@ impl Config {
                 .capture
                 .map(|c| CaptureChoice::from_str(&c, true).map_err(|m| anyhow!("capture: {m}")))
                 .transpose()?,
+            gpu_capture: raw.gpu_capture,
             tailscale: raw.tailscale,
             defaults: layer(raw.position, raw.scale, raw.bitrate_mbps, raw.workspace)?,
             receivers,
@@ -246,6 +252,7 @@ mod tests {
         encoder = "x264"
         cursor = false
         capture = "wlr"
+        gpu-capture = false
         tailscale = false
 
         [receiver."3F2A9C1E-AAAA"]
@@ -265,6 +272,7 @@ mod tests {
         assert_eq!(c.encoder, Some(encoder::Backend::X264));
         assert_eq!(c.capture, Some(CaptureChoice::Wlr));
         assert_eq!(c.tailscale, Some(false));
+        assert_eq!(c.gpu_capture, Some(false));
         assert!(Config::parse("tailscale = \"no\"").is_err());
         assert!(Config::parse("capture = \"dmabuf\"").is_err());
         assert_eq!(c.cursor, Some(CursorMode::Off));

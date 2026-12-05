@@ -1,11 +1,12 @@
 //! H.264 through the system FFmpeg: libx264 in software, a V4L2 mem2mem
-//! hardware encoder, or VA-API on an Intel or AMD GPU ([`Vaapi`]: the
-//! converted frame is uploaded to the GPU and encoded there). Capture hands
-//! us 4-byte RGB pixels in the compositor's
-//! byte order ([`PixelFormat`]); swscale converts them to the encoder's
-//! 4:2:0 format with BT.709 limited-range coefficients, which the
-//! stream's VUI announces so the receiver converts back the same way
-//! ([`Converter`], in parallel bands).
+//! hardware encoder, or VA-API on an Intel or AMD GPU. Capture hands us
+//! 4-byte RGB pixels in the compositor's byte order ([`PixelFormat`]);
+//! swscale converts them to the encoder's 4:2:0 format with BT.709
+//! limited-range coefficients, which the stream's VUI announces so the
+//! receiver converts back the same way ([`Converter`], in parallel bands).
+//!
+//! VA-API has a second way in ([`Feed`]): capture delivers the picture in a
+//! GPU surface, and the GPU converts and encodes it (`vaapi.rs`).
 
 use std::collections::VecDeque;
 use std::sync::Once;
@@ -19,8 +20,10 @@ use opendisplay_proto::video::{AccessUnit, NalType, access_units, nal_units};
 
 use super::convert::{Converter, band_count};
 use super::stage::{YuvFrame, new_video};
+use super::vaapi::{GpuConvert, Upload};
 use super::{Encoded, EncoderSettings};
 use crate::backend::PixelFormat;
+use crate::gpu::GpuFrame;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -29,99 +32,39 @@ pub enum Kind {
     Vaapi,
 }
 
-/// The GPU side of a VA-API encoder: the device and the pool of GPU frames
-/// that converted frames are uploaded into.
-struct Vaapi {
-    device: *mut ff::ffi::AVBufferRef,
-    frames: *mut ff::ffi::AVBufferRef,
+/// How a frame gets to the encoder.
+enum Feed {
+    /// The encoder reads the converted frame from memory.
+    Memory,
+    /// VA-API: the converted frame is copied into a surface.
+    Upload(Upload),
+    /// VA-API: capture delivers surfaces, and the GPU converts them.
+    Gpu(GpuConvert),
 }
 
-// SAFETY: the two references are owned by this value alone and FFmpeg's buffer
-// reference counts are thread-safe; the encoder uses them from one thread at a
-// time.
-unsafe impl Send for Vaapi {}
-
-impl Vaapi {
-    /// Open the default render node and a pool of NV12 frames of this size.
-    fn open(width: u32, height: u32) -> Result<Self> {
-        let mut device = std::ptr::null_mut();
-        // SAFETY: plain FFI; on success `device` is a new reference we own.
-        let r = unsafe {
-            ff::ffi::av_hwdevice_ctx_create(
-                &mut device,
-                ff::ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_VAAPI,
-                std::ptr::null(),
-                std::ptr::null_mut(),
-                0,
-            )
-        };
-        if r < 0 {
-            bail!("no VA-API device: {}", ff::Error::from(r));
+impl Feed {
+    /// The frames context a VA-API encoder is opened with (borrowed).
+    fn frames(&self) -> Option<*mut ff::ffi::AVBufferRef> {
+        match self {
+            Feed::Memory => None,
+            Feed::Upload(u) => Some(u.frames()),
+            Feed::Gpu(g) => Some(g.frames()),
         }
-        // From here `this` owns what was created, so an early return frees it.
-        let mut this = Self {
-            device,
-            frames: std::ptr::null_mut(),
-        };
-        // SAFETY: `device` is valid; the new frames context is ours, and its
-        // fields are written before it is initialised, as FFmpeg asks.
-        unsafe {
-            this.frames = ff::ffi::av_hwframe_ctx_alloc(this.device);
-            if this.frames.is_null() {
-                bail!("av_hwframe_ctx_alloc failed");
-            }
-            let ctx = (*this.frames).data as *mut ff::ffi::AVHWFramesContext;
-            (*ctx).format = Pixel::VAAPI.into();
-            (*ctx).sw_format = Pixel::NV12.into();
-            (*ctx).width = width as i32;
-            (*ctx).height = height as i32;
-            // The encoder holds a few frames as references.
-            (*ctx).initial_pool_size = 8;
-            let r = ff::ffi::av_hwframe_ctx_init(this.frames);
-            if r < 0 {
-                bail!("VA-API frames at {width}x{height}: {}", ff::Error::from(r));
-            }
-        }
-        Ok(this)
-    }
-
-    /// Copy a converted frame to the GPU; the returned frame carries its
-    /// colour description.
-    fn upload(&self, yuv: &ff::frame::Video) -> Result<ff::frame::Video> {
-        let mut gpu = ff::frame::Video::empty();
-        // SAFETY: `frames` is an initialised frames context; both frames are
-        // valid, and `gpu` gets its buffer from the pool before the copy.
-        unsafe {
-            let r = ff::ffi::av_hwframe_get_buffer(self.frames, gpu.as_mut_ptr(), 0);
-            if r < 0 {
-                bail!("no free VA-API frame: {}", ff::Error::from(r));
-            }
-            let r = ff::ffi::av_hwframe_transfer_data(gpu.as_mut_ptr(), yuv.as_ptr(), 0);
-            if r < 0 {
-                bail!("upload to the GPU: {}", ff::Error::from(r));
-            }
-            ff::ffi::av_frame_copy_props(gpu.as_mut_ptr(), yuv.as_ptr());
-        }
-        Ok(gpu)
     }
 }
 
-impl Drop for Vaapi {
-    fn drop(&mut self) {
-        // SAFETY: each is null or a reference we own; unref takes either.
-        unsafe {
-            ff::ffi::av_buffer_unref(&mut self.frames);
-            ff::ffi::av_buffer_unref(&mut self.device);
-        }
-    }
+/// The colour conversion on the CPU and the frame it writes.
+struct Software {
+    convert: Converter,
+    yuv: ff::frame::Video,
 }
 
 pub struct FfmpegEncoder {
     enc: ff::encoder::Video,
     /// Declared after `enc`: the encoder is closed before its GPU frames go.
-    vaapi: Option<Vaapi>,
-    convert: Converter,
-    yuv: ff::frame::Video,
+    feed: Feed,
+    /// None when capture delivers GPU frames.
+    software: Option<Software>,
     pts: i64,
     /// Capture instants of frames handed to the encoder, by pts. A hardware
     /// encoder may return a packet one call late.
@@ -130,6 +73,8 @@ pub struct FfmpegEncoder {
     /// without them (§5.1). x264 repeats them itself; V4L2 drivers vary.
     param_sets: Vec<u8>,
 }
+
+const GPU_ONLY: &str = "this encoder takes GPU frames only";
 
 static INIT: Once = Once::new();
 
@@ -146,22 +91,60 @@ impl FfmpegEncoder {
     /// `width`/`height` are already even.
     pub fn new(kind: Kind, width: u32, height: u32, s: EncoderSettings) -> Result<Self> {
         if kind != Kind::Vaapi {
-            return Self::open(kind, width, height, s, false);
+            return Self::open(kind, width, height, s, Feed::Memory, false).map_err(|(e, _)| e);
         }
-        // Intel's low-power encoder first: it runs in the GPU's fixed
-        // hardware, with less delay and less load. Older GPUs and AMD have
-        // only the full encoder.
-        Self::open(kind, width, height, s, true)
-            .or_else(|low| Self::open(kind, width, height, s, false).context(low))
+        init();
+        Self::open_vaapi(width, height, s, Feed::Upload(Upload::open(width, height)?))
     }
 
+    /// A VA-API encoder for the GPU frames of one capture (`first` is one of
+    /// them); it takes no other kind of frame.
+    pub fn for_gpu(first: &GpuFrame, s: EncoderSettings) -> Result<Self> {
+        init();
+        let (width, height) = first.dimensions();
+        Self::open_vaapi(width, height, s, Feed::Gpu(GpuConvert::new(first)?))
+    }
+
+    /// Intel's low-power encoder first: it runs in the GPU's fixed hardware,
+    /// with less delay and less load. Older GPUs and AMD have only the full
+    /// encoder.
+    fn open_vaapi(width: u32, height: u32, s: EncoderSettings, feed: Feed) -> Result<Self> {
+        Self::open(Kind::Vaapi, width, height, s, feed, true).or_else(|(low, feed)| {
+            tracing::debug!("VA-API low-power encoder: {low:#}");
+            Self::open(Kind::Vaapi, width, height, s, feed, false).map_err(|(full, _)| full)
+        })
+    }
+
+    /// An error hands `feed` back, for another try with it.
     fn open(
         kind: Kind,
         width: u32,
         height: u32,
         s: EncoderSettings,
+        feed: Feed,
         low_power: bool,
-    ) -> Result<Self> {
+    ) -> Result<Self, (anyhow::Error, Feed)> {
+        match Self::open_codec(kind, width, height, s, &feed, low_power) {
+            Ok((enc, software)) => Ok(Self {
+                enc,
+                feed,
+                software,
+                pts: 0,
+                in_flight: VecDeque::new(),
+                param_sets: Vec::new(),
+            }),
+            Err(e) => Err((e, feed)),
+        }
+    }
+
+    fn open_codec(
+        kind: Kind,
+        width: u32,
+        height: u32,
+        s: EncoderSettings,
+        feed: &Feed,
+        low_power: bool,
+    ) -> Result<(ff::encoder::Video, Option<Software>)> {
         init();
         let name = match kind {
             Kind::X264 => "libx264",
@@ -171,24 +154,23 @@ impl FfmpegEncoder {
         let codec = ff::encoder::find_by_name(name)
             .ok_or_else(|| anyhow!("this FFmpeg build has no {name}"))?;
         let format = pick_format(&codec, kind);
-        let vaapi = (kind == Kind::Vaapi)
-            .then(|| Vaapi::open(width, height))
-            .transpose()?;
+        let gpu_frames = feed.frames();
 
         let mut v = ff::codec::context::Context::new_with_codec(codec)
             .encoder()
             .video()?;
         v.set_width(width);
         v.set_height(height);
-        v.set_format(if vaapi.is_some() {
+        v.set_format(if gpu_frames.is_some() {
             Pixel::VAAPI
         } else {
             format
         });
-        if let Some(gpu) = &vaapi {
+        if let Some(frames) = gpu_frames {
             // SAFETY: a field write on a context we own and have not opened;
-            // the context takes its own reference to the frames.
-            unsafe { (*v.as_mut_ptr()).hw_frames_ctx = ff::ffi::av_buffer_ref(gpu.frames) };
+            // `frames` is valid while `feed` is, and the context gets its own
+            // reference to it.
+            unsafe { (*v.as_mut_ptr()).hw_frames_ctx = ff::ffi::av_buffer_ref(frames) };
         }
         v.set_time_base((1, 1_000_000));
         let fps = s.max_fps.round().max(1.0) as i32;
@@ -251,24 +233,40 @@ impl FfmpegEncoder {
             .open_with(opts)
             .with_context(|| format!("opening {name} at {width}x{height}"))?;
 
-        let convert = Converter::new(width, height, format, band_count(height, s.threads))?;
-
-        let yuv = new_video(format, width, height);
-
-        Ok(Self {
-            enc,
-            vaapi,
-            convert,
-            yuv,
-            pts: 0,
-            in_flight: VecDeque::new(),
-            param_sets: Vec::new(),
-        })
+        let software = match feed {
+            Feed::Gpu(_) => None,
+            Feed::Memory | Feed::Upload(_) => Some(Software {
+                convert: Converter::new(width, height, format, band_count(height, s.threads))?,
+                yuv: new_video(format, width, height),
+            }),
+        };
+        Ok((enc, software))
     }
 
-    /// The 4:2:0 format the encoder was opened with.
-    pub fn format(&self) -> Pixel {
-        self.yuv.format()
+    /// The 4:2:0 format converted frames are taken in; `None` for an
+    /// encoder of GPU frames.
+    pub fn format(&self) -> Option<Pixel> {
+        self.software.as_ref().map(|s| s.yuv.format())
+    }
+
+    /// Whether this encoder was opened for GPU frames like `frame`.
+    pub fn takes_gpu(&self, frame: &GpuFrame) -> bool {
+        matches!(&self.feed, Feed::Gpu(convert) if convert.takes(frame))
+    }
+
+    /// Encode a picture that capture left in a GPU surface.
+    pub fn encode_gpu(
+        &mut self,
+        frame: &GpuFrame,
+        force_idr: bool,
+        captured_at: Instant,
+    ) -> Result<Vec<Encoded>> {
+        let t0 = Instant::now();
+        let Feed::Gpu(convert) = &mut self.feed else {
+            bail!("this encoder takes frames in memory");
+        };
+        let mut nv12 = convert.convert(frame, self.pts)?;
+        self.submit(&mut nv12, force_idr, captured_at, t0)
     }
 
     pub fn encode(
@@ -280,11 +278,13 @@ impl FfmpegEncoder {
         captured_at: Instant,
     ) -> Result<Vec<Encoded>> {
         let t0 = Instant::now();
-        self.convert
-            .convert(pixels, stride, format, &mut self.yuv)?;
-        let mut yuv = std::mem::replace(&mut self.yuv, ff::frame::Video::empty());
+        let sw = self.software.as_mut().context(GPU_ONLY)?;
+        sw.convert.convert(pixels, stride, format, &mut sw.yuv)?;
+        let mut yuv = std::mem::replace(&mut sw.yuv, ff::frame::Video::empty());
         let out = self.submit(&mut yuv, force_idr, captured_at, t0);
-        self.yuv = yuv;
+        if let Some(sw) = self.software.as_mut() {
+            sw.yuv = yuv;
+        }
         out
     }
 
@@ -299,17 +299,16 @@ impl FfmpegEncoder {
     ) -> Result<Vec<Encoded>> {
         let t0 = Instant::now();
         let v = frame.video();
-        if (v.format(), v.width(), v.height())
-            != (self.yuv.format(), self.yuv.width(), self.yuv.height())
-        {
+        let own = &self.software.as_ref().context(GPU_ONLY)?.yuv;
+        if (v.format(), v.width(), v.height()) != (own.format(), own.width(), own.height()) {
             bail!(
                 "converted frame is {:?} {}x{}, the encoder takes {:?} {}x{}",
                 v.format(),
                 v.width(),
                 v.height(),
-                self.yuv.format(),
-                self.yuv.width(),
-                self.yuv.height()
+                own.format(),
+                own.width(),
+                own.height()
             );
         }
         let mut f = ff::frame::Video::empty();
@@ -334,12 +333,12 @@ impl FfmpegEncoder {
         } else {
             ff::picture::Type::None
         });
-        match &self.vaapi {
-            Some(gpu) => {
+        match &self.feed {
+            Feed::Upload(gpu) => {
                 let on_gpu = gpu.upload(frame)?;
                 self.enc.send_frame(&on_gpu)
             }
-            None => self.enc.send_frame(frame),
+            Feed::Memory | Feed::Gpu(_) => self.enc.send_frame(frame),
         }
         .context("send_frame")?;
         self.in_flight.push_back((self.pts, captured_at, t0));

@@ -20,7 +20,8 @@ between the two devices. **The stream is not encrypted**, so use it on a
 network you trust.
 
 Video is encoded on an Intel or AMD GPU through VA-API when the system has
-it (this fork), and on the CPU with x264 otherwise.
+it (this fork), and on the CPU with x264 otherwise. On Sway and Hyprland the
+picture then stays on the GPU from capture to the encoded stream.
 
 The other direction, a Linux machine as the display, is the
 [Linux receiver](#linux-receiver-beta), also in beta.
@@ -109,7 +110,7 @@ sudo pacman -S --needed rust ffmpeg libpipewire pkgconf clang nasm
 sudo dnf install rust cargo clang pkgconf-pkg-config nasm ffmpeg-free-devel pipewire-devel
 # Debian / Ubuntu
 sudo apt install rustup clang pkg-config nasm libavcodec-dev libavformat-dev \
-  libavutil-dev libswscale-dev libpipewire-0.3-dev && rustup default stable
+  libavutil-dev libswscale-dev libavfilter-dev libpipewire-0.3-dev && rustup default stable
 
 git clone https://github.com/peetzweg/opendisplay
 cd opendisplay/linux
@@ -201,6 +202,7 @@ Useful `run` options:
 | `--bitrate-mbps` | by the link | Video bitrate. Unset: 20 over the network; over a USB cable 4/3 Mbit per frame (80 at 60 fps, 160 at 120) |
 | `--max-fps` | 60 | Frame-rate cap; above 60 only when the receiver's decoder advertises it, and never above its panel rate |
 | `--encoder` | `auto` | `auto`, `v4l2m2m`, `vaapi`, `x264` or `openh264` |
+| `--no-gpu-capture` | off | Capture into memory also for VA-API (config: `gpu-capture = false`). Slower; for a desktop whose pictures come out wrong when captured into GPU buffers |
 | `--cursor` | `auto` | `auto`, `video` (always paint the cursor into the video) or `off`; `--no-cursor` is `off`. `auto` sends the cursor separately when the receiver and desktop support it, which today means never on Hyprland |
 | `--capture` | `auto` | Screen-capture protocol on Hyprland and Sway: `auto`, `ext` or `wlr`. `auto` uses `wlr` on Hyprland before 0.57, whose `ext` capture can crash when a display disappears |
 | `--workspace` | next free one | Show this workspace (name or number) on the virtual display, keeping your focus where it is. Hyprland and Sway; ignored with a warning on KDE Plasma, GNOME and X11 |
@@ -244,6 +246,7 @@ max-fps = 60
 encoder = "auto"         # "auto", "v4l2m2m", "vaapi", "x264" or "openh264"
 cursor = "auto"          # "auto", "video" or "off" (true/false: auto/off)
 capture = "auto"         # "auto", "ext" or "wlr"
+gpu-capture = true       # false: capture into memory also for VA-API
 workspace = "8"          # Hyprland/Sway: show workspace 8 on the virtual display
 tailscale = true         # false: never try Tailscale peers when Bonjour finds nothing
 
@@ -440,10 +443,15 @@ rm -r ~/.config/opendisplay                              # optional: your settin
   display changes. Hyprland's cursor-capture interface cannot deliver the
   cursor image yet, so the separate cursor channel stays off there. Use
   `--cursor off` to leave it out.
-* **Frames are converted on the CPU.** VA-API encodes on the GPU, but each
-  frame is still converted and uploaded from memory (about 9 ms at
-  2388x1668), so 120 fps needs capture straight into GPU buffers, which is
-  not done yet. Without VA-API, encoding runs on the CPU with x264. A 5K iMac streamed at 4096x2304 costs
+* **Capture into GPU buffers is tried on Sway only.** With VA-API and the
+  `ext` capture protocol the compositor draws each frame into a GPU buffer
+  that is converted and encoded there (Sway 1.12, Intel: 120 fps at
+  2388x1668 with about 1 % of the CPU time of x264). Hyprland 0.57 offers
+  the same buffers but is not tried yet. Where it cannot be used (the `wlr`
+  protocol, KDE, GNOME, X11, an odd size, a compositor that refuses the
+  buffers) frames are captured into memory, converted on the CPU and, for
+  VA-API, uploaded: about 9 ms a frame at 2388x1668, too slow for 120 fps.
+  Without VA-API, encoding runs on the CPU with x264. A 5K iMac streamed at 4096x2304 costs
   noticeably more CPU and shows about 55-70 ms end to end, against ~20 ms for
   an iPhone.
 * **Sway, KDE Plasma and GNOME are untested on real desktops.** See

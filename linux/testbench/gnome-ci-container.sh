@@ -18,7 +18,7 @@ else
   apt-get install -y --no-install-recommends \
     ca-certificates curl git sudo procps strace libcap2-bin \
     build-essential clang libclang-dev pkg-config nasm \
-    libavcodec-dev libavformat-dev libavutil-dev libswscale-dev libpipewire-0.3-dev \
+    libavcodec-dev libavformat-dev libavutil-dev libswscale-dev libavfilter-dev libpipewire-0.3-dev \
     mutter pipewire pipewire-bin wireplumber dbus dbus-bin dbus-daemon \
     libglib2.0-bin gsettings-desktop-schemas
 fi

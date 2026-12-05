@@ -6,8 +6,9 @@
 //!    driver ships. Never auto-selected unless a device accepts the session;
 //!    skipped without asking FFmpeg when no `/dev/video*` node is one.
 //! 2. `vaapi` — an Intel or AMD GPU through FFmpeg (`h264_vaapi`), Intel's
-//!    low-power encoder first. Frames are converted on the CPU and uploaded;
-//!    capture straight into GPU buffers is the next step.
+//!    low-power encoder first. Where capture delivers GPU frames
+//!    ([`FrameBuf::Gpu`]) the GPU also converts them and the CPU never
+//!    reads a picture; else frames are converted on the CPU and uploaded.
 //! 3. `x264` — libx264 through FFmpeg, `tune=zerolatency`. The software
 //!    default: several times faster than OpenH264 on the same cores.
 //! 4. `openh264` — compiled in, so it works even where the system FFmpeg was
@@ -18,6 +19,7 @@ mod ffmpeg;
 mod openh264;
 mod stage;
 mod v4l2;
+mod vaapi;
 
 pub use stage::{ConvertStage, MIN_STAGE_WIDTH, YuvFrame};
 
@@ -49,6 +51,13 @@ pub fn v4l2m2m_present() -> bool {
 }
 
 impl Backend {
+    /// Whether an encoder asked for as `self` may be the one that reads GPU
+    /// frames ([`Encoder::for_frame`]); capture is then asked for them
+    /// ([`crate::backend::CaptureOptions::gpu`]).
+    pub fn takes_gpu_frames(self) -> bool {
+        matches!(self, Backend::Auto | Backend::Vaapi)
+    }
+
     fn label(self) -> &'static str {
         match self {
             Backend::Auto => "auto",
@@ -149,6 +158,38 @@ impl Encoder {
         bail!("no H.264 encoder could be opened: {}", errors.join("; "))
     }
 
+    /// The encoder for frames like `frame`: [`Encoder::new`] at its size
+    /// for a frame in memory; for a GPU frame VA-API on the frame's device,
+    /// which is the one backend that reads them.
+    pub fn for_frame(frame: &Frame, s: EncoderSettings) -> Result<Self> {
+        let (width, height) = frame.dimensions();
+        let FrameBuf::Gpu(gpu) = &frame.buf else {
+            return Self::new(width, height, s);
+        };
+        if !s.backend.takes_gpu_frames() {
+            bail!("{} cannot encode GPU frames", s.backend.label());
+        }
+        Ok(Self {
+            imp: Imp::Ffmpeg(ffmpeg::FfmpegEncoder::for_gpu(gpu, s)?),
+            backend: Backend::Vaapi,
+            width,
+            height,
+        })
+    }
+
+    /// Whether this encoder can encode `frame`; if not, open another with
+    /// [`Encoder::for_frame`].
+    pub fn takes(&self, frame: &Frame) -> bool {
+        let (w, h) = frame.dimensions();
+        (w & !1, h & !1) == (self.width, self.height)
+            && match (&frame.buf, &self.imp) {
+                (FrameBuf::Gpu(g), Imp::Ffmpeg(e)) => e.takes_gpu(g),
+                (FrameBuf::Gpu(_), Imp::OpenH264(_)) => false,
+                (_, Imp::Ffmpeg(e)) => e.format().is_some(),
+                (_, Imp::OpenH264(_)) => true,
+            }
+    }
+
     /// The backend that actually opened; pass it back in [`EncoderSettings`]
     /// so a resize does not probe again.
     pub fn backend(&self) -> Backend {
@@ -159,15 +200,11 @@ impl Encoder {
         self.backend.label()
     }
 
-    pub fn dimensions(&self) -> (u32, u32) {
-        (self.width, self.height)
-    }
-
     /// The 4:2:0 format this encoder takes pre-converted frames in
     /// ([`FrameBuf::Yuv`] from a [`ConvertStage`]), if any.
     pub fn yuv_format(&self) -> Option<ff::format::Pixel> {
         match &self.imp {
-            Imp::Ffmpeg(e) => Some(e.format()),
+            Imp::Ffmpeg(e) => e.format(),
             // OpenH264 converts with its own coefficients and announces no
             // BT.709 colour; its frames stay unconverted.
             Imp::OpenH264(_) => None,
@@ -175,9 +212,9 @@ impl Encoder {
     }
 
     /// Encode one frame: 4-byte RGB pixels in the capture's byte order
-    /// ([`crate::backend::PixelFormat`]), or already converted by a
-    /// [`ConvertStage`]; a dmabuf frame is an error until a VA-API backend
-    /// exists. Returns the pictures the encoder produced, in order: usually
+    /// ([`crate::backend::PixelFormat`]), already converted by a
+    /// [`ConvertStage`], or in a GPU surface (for an encoder from
+    /// [`Encoder::for_frame`]). Returns the pictures the encoder produced, in order: usually
     /// one, none when it skipped the frame or holds it, two when a lagging
     /// encoder catches up.
     pub fn encode(&mut self, frame: &Frame, force_idr: bool) -> Result<Vec<Encoded>> {
@@ -202,7 +239,122 @@ impl Encoder {
             ) => e.encode(pixels, *stride, *format, force_idr, frame.captured_at),
             (FrameBuf::Yuv(y), Imp::Ffmpeg(e)) => e.encode_yuv(y, force_idr, frame.captured_at),
             (FrameBuf::Yuv(_), _) => bail!("{} takes RGB frames only", self.label()),
-            (FrameBuf::Dmabuf { .. }, _) => bail!("{} cannot encode dmabuf frames", self.label()),
+            (FrameBuf::Gpu(g), Imp::Ffmpeg(e)) => e.encode_gpu(g, force_idr, frame.captured_at),
+            (FrameBuf::Gpu(_), _) => bail!("{} cannot encode GPU frames", self.label()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::{PixelFormat, Pixels};
+    use crate::gpu::tests::picture;
+
+    fn settings(backend: Backend) -> EncoderSettings {
+        EncoderSettings {
+            backend,
+            bitrate_bps: 8_000_000,
+            max_fps: 60.0,
+            threads: 1,
+        }
+    }
+
+    fn frame(buf: FrameBuf) -> Frame {
+        Frame {
+            captured_at: Instant::now(),
+            presentation_ns: None,
+            buf,
+        }
+    }
+
+    /// The first picture of an H.264 stream as (Y, U, V) at its centre.
+    fn decoded_centre(annexb: &[u8]) -> (u8, u8, u8) {
+        let codec = ff::decoder::find(ff::codec::Id::H264).expect("an H.264 decoder");
+        let mut dec = ff::codec::context::Context::new_with_codec(codec)
+            .decoder()
+            .video()
+            .unwrap();
+        dec.send_packet(&ff::Packet::copy(annexb)).unwrap();
+        dec.send_eof().unwrap();
+        let mut v = ff::frame::Video::empty();
+        dec.receive_frame(&mut v).unwrap();
+        assert_eq!(v.format(), ff::format::Pixel::YUV420P);
+        let at =
+            |plane: usize, x: u32, y: u32| v.data(plane)[y as usize * v.stride(plane) + x as usize];
+        let (x, y) = (v.width() / 2, v.height() / 2);
+        (at(0, x, y), at(1, x / 2, y / 2), at(2, x / 2, y / 2))
+    }
+
+    #[test]
+    fn gpu_frames_are_converted_and_encoded_on_the_gpu() {
+        // #3366cc; in BT.709 limited range that is Y 101, U 178, V 101.
+        let colour = [0xcc, 0x66, 0x33];
+        let Some(gpu) = picture(1280, 720, colour) else {
+            eprintln!("no VA-API; skipped");
+            return;
+        };
+        let gpu = frame(FrameBuf::Gpu(gpu));
+        let mut enc = match Encoder::for_frame(&gpu, settings(Backend::Auto)) {
+            Ok(e) => e,
+            Err(e) => {
+                eprintln!("no VA-API H.264 encoder ({e:#}); skipped");
+                return;
+            }
+        };
+        assert_eq!(enc.backend(), Backend::Vaapi);
+        assert!(enc.takes(&gpu));
+        assert_eq!(
+            enc.yuv_format(),
+            None,
+            "nothing for the convert stage to do"
+        );
+
+        let first = enc.encode(&gpu, true).unwrap();
+        assert_eq!(first.len(), 1);
+        assert!(first[0].unit.is_idr);
+        let (y, u, v) = decoded_centre(&first[0].unit.annexb);
+        for (got, want) in [(y, 101), (u, 178), (v, 101)] {
+            assert!(got.abs_diff(want) <= 3, "decoded ({y}, {u}, {v})");
+        }
+        let second = enc.encode(&gpu, false).unwrap();
+        assert_eq!(second.len(), 1);
+        assert!(!second[0].unit.is_idr);
+
+        // A capture restarted for the same output: another pool, same device.
+        let restarted = frame(FrameBuf::Gpu(picture(1280, 720, colour).unwrap()));
+        assert!(enc.takes(&restarted));
+        assert_eq!(enc.encode(&restarted, false).unwrap().len(), 1);
+
+        // Another size, or a frame in memory, needs another encoder.
+        let resized = frame(FrameBuf::Gpu(picture(640, 480, colour).unwrap()));
+        assert!(!enc.takes(&resized));
+        let memory = frame(FrameBuf::Cpu {
+            pixels: Pixels::Owned(vec![0; 1280 * 720 * 4]),
+            width: 1280,
+            height: 720,
+            stride: 1280 * 4,
+            format: PixelFormat::Xrgb8888,
+        });
+        assert!(!enc.takes(&memory));
+        assert!(enc.encode(&memory, false).is_err());
+
+        // Only VA-API reads GPU frames.
+        assert!(Encoder::for_frame(&gpu, settings(Backend::X264)).is_err());
+        assert!(!Backend::X264.takes_gpu_frames());
+    }
+
+    #[test]
+    fn an_encoder_of_frames_in_memory_takes_no_gpu_frame() {
+        let Some(gpu) = picture(1280, 720, [0, 0, 0]) else {
+            eprintln!("no VA-API; skipped");
+            return;
+        };
+        let Ok(enc) = Encoder::new(1280, 720, settings(Backend::Vaapi)) else {
+            eprintln!("no VA-API H.264 encoder; skipped");
+            return;
+        };
+        assert!(!enc.takes(&frame(FrameBuf::Gpu(gpu))));
+        assert!(enc.yuv_format().is_some());
     }
 }

@@ -7,6 +7,7 @@ mod disconnect;
 mod discover;
 mod doctor;
 mod encoder;
+mod gpu;
 mod latest;
 #[cfg(feature = "pipewire")]
 mod pipewire;
@@ -120,6 +121,11 @@ enum Cmd {
         /// H.264 encoder backend (#360) [default: auto, or the config file's].
         #[arg(long, value_enum)]
         encoder: Option<encoder::Backend>,
+        /// Capture into memory buffers also for an encoder that reads GPU
+        /// buffers (VA-API): slower, for a desktop whose GPU frames come out
+        /// wrong [default: off, or the config file's `gpu-capture = false`].
+        #[arg(long)]
+        no_gpu_capture: bool,
         /// Encoder threads (0 = all cores).
         #[arg(long, default_value_t = 0)]
         threads: u16,
@@ -382,6 +388,7 @@ fn real_main() -> Result<i32> {
             scale,
             threads,
             encoder,
+            no_gpu_capture,
             cursor,
             no_cursor,
             position,
@@ -434,6 +441,7 @@ fn real_main() -> Result<i32> {
                         },
                         threads: dev::threads_or_all(threads),
                         encoder: encoder.or(config.encoder).unwrap_or(encoder::Backend::Auto),
+                        gpu_capture: !no_gpu_capture && config.gpu_capture.unwrap_or(true),
                         cursor: if no_cursor {
                             session::CursorMode::Off
                         } else {

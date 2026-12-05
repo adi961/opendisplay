@@ -57,9 +57,10 @@ openh264 = { version = "0.9", features = ["source"] }
 # Pure Rust, no libxcb.
 x11rb = { version = "0.13", features = ["randr", "shm", "damage", "xfixes", "xtest"] }
 libc = "0.2"
-# Encoder + swscale only; ffmpeg-next needs `format` to compile, never used.
+# Encoder + swscale, and libavfilter for the VA-API colour conversion of GPU
+# frames (scale_vaapi); ffmpeg-next needs `format` to compile, never used.
 # 9.1 handles FFmpeg 9.1's new enums and requires the corrected CUDA bindings.
-ffmpeg-next = { version = "9.1", default-features = false, features = ["codec", "format", "software-scaling"] }
+ffmpeg-next = { version = "9.1", default-features = false, features = ["codec", "format", "software-scaling", "filter"] }
 
 # OpenH264 is C++ compiled by `cc` at the profile's opt-level; at -O0 it is
 # ~10x slower than release, which makes debug-build sender tests misleading.

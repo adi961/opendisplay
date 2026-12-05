@@ -155,6 +155,16 @@ pub enum Dev {
         /// Keep the output this long after capturing, in seconds.
         #[arg(long, default_value_t = 0.0)]
         hold: f64,
+        /// The encoder, as for `run`. `auto` and `vaapi` capture into GPU
+        /// buffers where the desktop can.
+        #[arg(long, value_enum, default_value_t = encoder::Backend::Auto)]
+        encoder: encoder::Backend,
+        /// Capture into memory buffers whatever the encoder.
+        #[arg(long)]
+        no_gpu_capture: bool,
+        /// Write the encoded H.264 stream to this file.
+        #[arg(long)]
+        save: Option<std::path::PathBuf>,
         #[command(flatten)]
         backend: crate::BackendArgs,
     },
@@ -275,6 +285,9 @@ pub fn run(cmd: Dev) -> Result<()> {
             position,
             workspace,
             hold,
+            encoder,
+            no_gpu_capture,
+            save,
             backend,
         } => smoke(
             &backend.request(),
@@ -283,6 +296,14 @@ pub fn run(cmd: Dev) -> Result<()> {
             (workspace, Duration::from_secs_f64(hold)),
             frames,
             Duration::from_secs_f64(timeout),
+            SmokeEncoder {
+                backend: encoder,
+                gpu_capture: encoder.takes_gpu_frames() && !no_gpu_capture,
+                save: save.map(std::fs::File::create).transpose()?,
+                open: None,
+                gpu_frames: 0,
+                encode_ms: Vec::new(),
+            },
         ),
     }
 }
@@ -734,6 +755,56 @@ fn parse_size(s: &str) -> Result<(u32, u32)> {
 
 /// TODO(§4.3): `--connect <addr>` to stream to `od-receiver --sink none`
 /// instead of encoding locally.
+/// The smoke's encoder: opened for the first frame, again when a frame
+/// does not fit it (a resize).
+struct SmokeEncoder {
+    backend: encoder::Backend,
+    gpu_capture: bool,
+    save: Option<std::fs::File>,
+    open: Option<encoder::Encoder>,
+    /// Frames that arrived in GPU buffers.
+    gpu_frames: u32,
+    /// The time each picture took, conversion included.
+    encode_ms: Vec<f64>,
+}
+
+impl SmokeEncoder {
+    /// Encode one frame; the number of pictures it made.
+    fn encode(&mut self, frame: &crate::backend::Frame, force_idr: bool) -> Result<u32> {
+        use std::io::Write as _;
+        self.gpu_frames += u32::from(matches!(frame.buf, FrameBuf::Gpu(_)));
+        if self.open.as_ref().is_none_or(|e| !e.takes(frame)) {
+            self.open = None;
+            self.open = Some(encoder::Encoder::for_frame(
+                frame,
+                encoder::EncoderSettings {
+                    backend: self.backend,
+                    bitrate_bps: 8_000_000,
+                    max_fps: 60.0,
+                    threads: threads_or_all(0),
+                },
+            )?);
+        }
+        let units = self.open.as_mut().expect("open").encode(frame, force_idr)?;
+        for u in &units {
+            self.encode_ms.push(u.encode_ms);
+            if let Some(file) = &mut self.save {
+                file.write_all(&u.unit.annexb)?;
+            }
+        }
+        Ok(units.len() as u32)
+    }
+
+    /// The median time of a picture, in ms.
+    fn median_ms(&mut self) -> f64 {
+        self.encode_ms.sort_by(f64::total_cmp);
+        self.encode_ms
+            .get(self.encode_ms.len() / 2)
+            .copied()
+            .unwrap_or(0.0)
+    }
+}
+
 fn smoke(
     req: &detect::Request,
     (size, hz, resize): (&str, u32, Option<&str>),
@@ -741,6 +812,7 @@ fn smoke(
     (workspace, hold): (Option<String>, Duration),
     frames: u32,
     timeout: Duration,
+    mut enc: SmokeEncoder,
 ) -> Result<()> {
     let (width, height) = parse_size(size)?;
     let resize = resize.map(parse_size).transpose()?;
@@ -773,7 +845,6 @@ fn smoke(
     let move_pointer = workspace.is_none();
     info!("smoke: display {}", vd.info());
 
-    let mut enc: Option<encoder::Encoder> = None;
     let (mut captured, mut encoded) = (0u32, 0u32);
     let start = Instant::now();
     let mut result = smoke_capture(
@@ -791,7 +862,6 @@ fn smoke(
         (spec.width, spec.height) = (width, height);
         result = vd.reconfigure(&spec).and_then(|()| {
             info!("smoke: reconfigured to {}", vd.info());
-            enc = None;
             smoke_capture(
                 vd.as_mut(),
                 frames,
@@ -809,9 +879,11 @@ fn smoke(
     let closed = vd.close(false);
     result?;
     closed?;
+    let median_ms = enc.median_ms();
     info!(
-        "smoke ok: {captured} frames captured, {encoded} encoded ({}) in {:.1}s",
-        enc.as_ref().map_or("-", |e| e.label()),
+        "smoke ok: {captured} frames captured ({} in GPU buffers), {encoded} encoded ({}, p50 {median_ms:.1} ms) in {:.1}s",
+        enc.gpu_frames,
+        enc.open.as_ref().map_or("-", |e| e.label()),
         start.elapsed().as_secs_f64()
     );
     Ok(())
@@ -824,12 +896,15 @@ fn smoke_capture(
     frames: u32,
     timeout: Duration,
     move_pointer: bool,
-    enc: &mut Option<encoder::Encoder>,
+    enc: &mut SmokeEncoder,
     (captured, encoded): (&mut u32, &mut u32),
 ) -> Result<()> {
     let (tx, rx) = std::sync::mpsc::sync_channel::<CaptureEvent>(2);
     vd.start_capture(
-        CaptureOptions { cursor: true },
+        CaptureOptions {
+            cursor: true,
+            gpu: enc.gpu_capture,
+        },
         Box::new(move |ev| {
             let _ = tx.try_send(ev);
         }),
@@ -857,21 +932,7 @@ fn smoke_capture(
             Ok(CaptureEvent::Frame(f)) => {
                 got += 1;
                 *captured += 1;
-                let (w, h) = f.dimensions();
-                let e = match enc {
-                    Some(e) => e,
-                    None => enc.insert(encoder::Encoder::new(
-                        w,
-                        h,
-                        encoder::EncoderSettings {
-                            backend: encoder::Backend::Auto,
-                            bitrate_bps: 8_000_000,
-                            max_fps: 60.0,
-                            threads: threads_or_all(0),
-                        },
-                    )?),
-                };
-                *encoded += e.encode(&f, got == 1)?.len() as u32;
+                *encoded += enc.encode(&f, got == 1)?;
             }
             Ok(CaptureEvent::Ended(why)) => bail!("capture ended: {why}"),
             Err(_) => {}

@@ -78,7 +78,7 @@ sudo pacman -S --needed rust ffmpeg libpipewire pkgconf clang nasm
 sudo dnf install rust cargo clang pkgconf-pkg-config nasm ffmpeg-free-devel pipewire-devel
 # Debian / Ubuntu
 sudo apt install rustup clang pkg-config nasm libavcodec-dev libavformat-dev \
-  libavutil-dev libswscale-dev libpipewire-0.3-dev && rustup default stable
+  libavutil-dev libswscale-dev libavfilter-dev libpipewire-0.3-dev && rustup default stable
 
 git clone https://github.com/peetzweg/opendisplay
 cd opendisplay/linux

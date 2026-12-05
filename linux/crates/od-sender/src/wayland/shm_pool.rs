@@ -2,7 +2,8 @@
 //! buffer is mapped once, a ready frame goes out as a [`Lease`] on its
 //! buffer, and dropping the lease hands the buffer back for the next frame.
 //! The compositor never writes into a buffer that is lent out, because the
-//! capture loop only attaches buffers it took from the free list.
+//! capture loop only attaches buffers it took from the free list. A GPU
+//! buffer has no mapping and is lent out as a bare [`Slot`].
 
 use std::fs::File;
 use std::os::fd::AsRawFd;
@@ -120,23 +121,36 @@ impl Recycler {
         s.generation += 1;
     }
 
+    /// Lend buffer `index` out; it is free again when the slot is dropped.
+    pub fn slot(&self, index: usize) -> Slot {
+        Slot {
+            recycler: self.clone(),
+            index,
+            generation: self.state().generation,
+        }
+    }
+
     /// Lend buffer `index` (holding `len` bytes of `map`) out.
     pub fn lease(&self, index: usize, map: Arc<Mapping>, len: usize) -> Lease {
         assert!(len <= map.len);
         Lease {
-            recycler: self.clone(),
-            index,
-            generation: self.state().generation,
+            _slot: self.slot(index),
             map,
             len,
         }
     }
 }
 
-pub struct Lease {
+/// A buffer that is lent out.
+pub struct Slot {
     recycler: Recycler,
     index: usize,
     generation: u64,
+}
+
+/// A lent-out buffer and its pixels.
+pub struct Lease {
+    _slot: Slot,
     map: Arc<Mapping>,
     len: usize,
 }
@@ -155,7 +169,7 @@ impl std::ops::Deref for Lease {
     }
 }
 
-impl Drop for Lease {
+impl Drop for Slot {
     fn drop(&mut self) {
         let mut s = self.recycler.state();
         if s.generation == self.generation {
@@ -215,6 +229,19 @@ mod tests {
         assert_eq!(r.take(), None);
         drop(r.lease(0, map, 4));
         assert_eq!(r.take(), Some(0));
+    }
+
+    #[test]
+    fn a_dropped_slot_frees_its_buffer() {
+        let r = Recycler::default();
+        let slot = r.slot(3);
+        assert_eq!(r.take(), None);
+        drop(slot);
+        assert_eq!(r.take(), Some(3));
+        let old = r.slot(3);
+        r.reset();
+        drop(old);
+        assert_eq!(r.take(), None, "a slot from before a reset is not returned");
     }
 
     #[test]

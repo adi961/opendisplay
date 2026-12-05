@@ -76,6 +76,8 @@ pub struct RunOptions {
     pub desktop: DesktopOptions,
     pub threads: u16,
     pub encoder: crate::encoder::Backend,
+    /// Capture into GPU buffers when the encoder can read them.
+    pub gpu_capture: bool,
     /// How the cursor reaches the receiver.
     pub cursor: CursorMode,
     /// Where the virtual output goes.
@@ -255,6 +257,10 @@ fn spawn_reporting_panics(
         })
 }
 
+/// GPU frames in a row that fail to encode before capture is put back on
+/// frames in memory.
+const GPU_FAILURES_TO_GIVE_UP: u32 = 3;
+
 /// Encoder thread fed by a capture [`FrameSink`]: latest frame wins, rate
 /// capped, last frame replayed as an IDR on a static screen (§5.3).
 struct EncodePipeline {
@@ -279,7 +285,15 @@ impl EncodePipeline {
         let enc_force = force_idr.clone();
         let stage = ConvertStage::new();
         let enc_stage = stage.clone();
+        let enc_lost = lost_tx.clone();
         spawn_reporting_panics("encode", lost_tx.clone(), move || {
+            // GPU frames that cannot be encoded end this pipeline: capture
+            // is told to deliver frames in memory, and the session rebuilds.
+            let no_gpu_frames = |why: String| {
+                crate::gpu::give_up(&why);
+                let _ = enc_lost.send(format!("GPU frames cannot be encoded ({why})"));
+            };
+            let mut gpu_failures = 0u32;
             let mut encoder: Option<Encoder> = None;
             let mut last: Option<Frame> = None;
             // Newest captured frame not yet encoded. A frame that arrives
@@ -315,25 +329,33 @@ impl EncodePipeline {
                 };
                 last_start = Instant::now();
                 let (w, h) = frame.dimensions();
-                if encoder
-                    .as_ref()
-                    .is_none_or(|e| e.dimensions() != (w & !1, h & !1))
-                {
-                    match Encoder::new(w, h, settings) {
+                let on_gpu = matches!(frame.buf, crate::backend::FrameBuf::Gpu(_));
+                if encoder.as_ref().is_none_or(|e| !e.takes(&frame)) {
+                    // The old one goes first: two do not fit every GPU.
+                    encoder = None;
+                    match Encoder::for_frame(&frame, settings) {
                         Ok(e) => {
                             info!(
-                                "encoder: {} {}x{} {:.1} Mbit/s, {} threads",
+                                "encoder: {} {}x{} {:.1} Mbit/s, {}",
                                 e.label(),
                                 w & !1,
                                 h & !1,
                                 settings.bitrate_bps as f64 / 1e6,
-                                settings.threads
+                                if on_gpu {
+                                    "frames stay on the GPU".to_string()
+                                } else {
+                                    format!("{} threads", settings.threads)
+                                }
                             );
                             // A resize reopens the same backend without probing.
                             settings.backend = e.backend();
                             enc_stage.bind(&e);
                             encoder = Some(e);
                             enc_force.store(true, Ordering::Relaxed);
+                        }
+                        Err(e) if on_gpu => {
+                            no_gpu_frames(format!("{e:#}"));
+                            break;
                         }
                         Err(e) => {
                             warn!("encoder init failed: {e:#}");
@@ -344,6 +366,7 @@ impl EncodePipeline {
                 let force = enc_force.swap(false, Ordering::Relaxed);
                 match encoder.as_mut().unwrap().encode(&frame, force) {
                     Ok(units) => {
+                        gpu_failures = 0;
                         if force && !units.iter().any(|u| u.unit.is_idr) {
                             warn!("encoder ignored the IDR request");
                             enc_force.store(true, Ordering::Relaxed);
@@ -355,7 +378,14 @@ impl EncodePipeline {
                             break;
                         }
                     }
-                    Err(e) => warn!("encode failed: {e:#}"),
+                    Err(e) => {
+                        warn!("encode failed: {e:#}");
+                        gpu_failures += u32::from(on_gpu);
+                        if gpu_failures == GPU_FAILURES_TO_GIVE_UP {
+                            no_gpu_frames(format!("{e:#}"));
+                            break;
+                        }
+                    }
                 }
                 last = Some(frame);
             }
@@ -521,7 +551,11 @@ fn build(
             }
         }
     }
-    display.start_capture(CaptureOptions { cursor: painted }, pipe.sink())?;
+    let capture = CaptureOptions {
+        cursor: painted,
+        gpu: opts.gpu_capture && opts.encoder.takes_gpu_frames(),
+    };
+    display.start_capture(capture, pipe.sink())?;
     let input = match display.input() {
         Ok(i) => Some(i),
         Err(e) => {
@@ -1426,6 +1460,33 @@ mod tests {
         assert_ne!(output_name(Some("a b c1")), output_name(Some("a b c2")));
     }
 
+    /// GPU frames nothing can encode: the pipeline says so once, and the
+    /// rebuilt capture is on memory buffers ([`crate::gpu::gave_up`]).
+    #[test]
+    fn gpu_frames_that_cannot_be_encoded_end_the_pipeline() {
+        let Some(picture) = crate::gpu::tests::picture(640, 480, [0, 0, 0]) else {
+            eprintln!("no VA-API; skipped");
+            return;
+        };
+        // x264 reads no GPU frame, on any machine.
+        let mut pipe = EncodePipeline::start(EncoderSettings {
+            backend: crate::encoder::Backend::X264,
+            bitrate_bps: 1_000_000,
+            max_fps: 60.0,
+            threads: 1,
+        })
+        .unwrap();
+        let mut sink = pipe.sink();
+        sink(CaptureEvent::Frame(Frame {
+            captured_at: Instant::now(),
+            presentation_ns: None,
+            buf: crate::backend::FrameBuf::Gpu(picture),
+        }));
+        let why = pipe.lost_rx.blocking_recv().expect("the pipeline reports");
+        assert!(why.contains("GPU frames cannot be encoded"), "{why}");
+        assert!(crate::gpu::gave_up());
+    }
+
     #[test]
     fn the_bitrate_follows_the_link_when_none_is_set() {
         assert_eq!(auto_bitrate_mbps(true, 60), 80.0);
@@ -1441,6 +1502,7 @@ mod tests {
             desktop: DesktopOptions::default(),
             threads: 1,
             encoder: crate::encoder::Backend::Auto,
+            gpu_capture: true,
             cursor: CursorMode::Auto,
             position: Position::AutoRight,
             workspace: None,

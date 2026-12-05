@@ -114,7 +114,10 @@ impl<O: OutputControl> VirtualDisplay for CapturedDisplay<O> {
         if let Some(mut c) = self.capture.take() {
             c.stop();
         }
-        let opts = CaptureOptions { cursor: painted };
+        let opts = CaptureOptions {
+            cursor: painted,
+            ..opts
+        };
         self.capture = Some(spawn_frames(
             &self.output.info().name,
             opts,

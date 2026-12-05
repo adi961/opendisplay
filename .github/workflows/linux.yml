@@ -60,7 +60,7 @@ jobs:
             pkg-config libwayland-dev \
             libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
             gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-libav \
-            libavcodec-dev libavformat-dev libavutil-dev libswscale-dev libclang-dev \
+            libavcodec-dev libavformat-dev libavutil-dev libswscale-dev libavfilter-dev libclang-dev \
             libpipewire-0.3-dev libgtk-4-dev nasm
       # nasm: OpenH264's x86 assembly, as the AUR package builds it (a
       # PKGBUILD makedepend on x86_64); without it CI tests the C fallback.
