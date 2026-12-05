@@ -179,6 +179,12 @@ impl FfmpegEncoder {
         v.set_color_range(color::Range::MPEG);
 
         let mut opts = ff::Dictionary::new();
+        // Faster than High@L5.2 allows (only with --panel-rate): FFmpeg would
+        // signal a level 6, which VA-API drivers refuse; Apple's decoders
+        // take such a stream as 5.2.
+        if past_level_5_2(width, height, fps) {
+            opts.set("level", "5.2");
+        }
         match kind {
             Kind::X264 => {
                 // Quality-targeted with a VBV cap: a static desktop costs
@@ -404,6 +410,13 @@ impl FfmpegEncoder {
     }
 }
 
+/// Whether `fps` pictures a second of this size are more macroblocks than
+/// H.264 level 5.2 allows (MaxMBPS 2,073,600).
+fn past_level_5_2(width: u32, height: u32, fps: i32) -> bool {
+    let macroblocks = u64::from(width.div_ceil(16)) * u64::from(height.div_ceil(16));
+    macroblocks * fps.max(0) as u64 > 2_073_600
+}
+
 /// x264 wants planar I420; V4L2 encoders usually take NV12 and sometimes
 /// only that. VA-API takes GPU frames, which we fill from NV12.
 fn pick_format(codec: &ff::Codec, kind: Kind) -> Pixel {
@@ -426,4 +439,16 @@ fn pick_format(codec: &ff::Codec, kind: Kind) -> Pixel {
         .copied()
         .find(|p| listed.is_empty() || listed.contains(p))
         .unwrap_or(prefs[0])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::past_level_5_2;
+
+    #[test]
+    fn an_ipad_pro_at_120_is_past_level_5_2() {
+        assert!(past_level_5_2(2732, 2048, 120));
+        assert!(!past_level_5_2(2732, 2048, 93));
+        assert!(!past_level_5_2(2388, 1668, 120));
+    }
 }

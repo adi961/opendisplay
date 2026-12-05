@@ -67,6 +67,11 @@ pub struct DesktopOptions {
     pub scale: ScalePolicy,
     /// `--max-fps`: lowers the stream rate below the receiver's panel rate.
     pub max_fps: Option<f32>,
+    /// `--panel-rate`: stream up to the panel's rate whatever the receiver's
+    /// H.264 entry promises and High@L5.2 allows. The OpenDisplay app on an
+    /// iPad announces 60 fps for H.264 but decodes 120 (an iPad Pro 12.9" at
+    /// 2732x2048 over the cable).
+    pub panel_rate: bool,
 }
 
 /// Where the panel facts came from.
@@ -353,6 +358,8 @@ struct Limits {
     legacy_ceiling: Option<Size>,
     envelopes: Result<Vec<Envelope>, PlanError>,
     target_fps: u32,
+    /// [`DesktopOptions::panel_rate`].
+    panel_rate: bool,
 }
 
 impl Limits {
@@ -387,6 +394,7 @@ impl Limits {
             legacy_ceiling,
             envelopes,
             target_fps,
+            panel_rate: opts.panel_rate,
         }
     }
 
@@ -432,6 +440,9 @@ impl Limits {
         let pps = cap.and_then(|c| c.max_pixels_per_second);
         if let Some(pps) = pps {
             size = fit_pixels(size, pps)?;
+        }
+        if self.panel_rate {
+            return Some((size, self.target_fps));
         }
         // The panel rate is a display fact, not a decoder promise (§6.1):
         // above the legacy 60 only when this H.264 entry says so.
@@ -607,16 +618,19 @@ mod tests {
         DesktopOptions {
             scale,
             max_fps: None,
+            panel_rate: false,
         }
     }
 
     const PASS: DesktopOptions = DesktopOptions {
         scale: ScalePolicy::Passthrough,
         max_fps: None,
+        panel_rate: false,
     };
     const MAC: DesktopOptions = DesktopOptions {
         scale: ScalePolicy::Mac,
         max_fps: None,
+        panel_rate: false,
     };
 
     /// (output w, h, hz, scale, capped), (stream w, h, fps)
@@ -840,6 +854,7 @@ mod tests {
         let o = DesktopOptions {
             scale: ScalePolicy::Passthrough,
             max_fps: Some(30.0),
+            panel_rate: false,
         };
         assert_eq!(plan(&h, &o).unwrap().stream.fps, 30);
         // A 120 Hz panel is a display fact, not a decoder promise: the
@@ -868,6 +883,16 @@ mod tests {
         // minus one of headroom.
         h.video_caps = h264_at(120);
         assert_eq!(plan(&h, &PASS).unwrap().stream.fps, 93);
+        // --panel-rate: the panel's 120, past the entry's 60 and the level,
+        // and still under --max-fps.
+        h.video_caps = h264_at(60);
+        let mut trust = DesktopOptions {
+            panel_rate: true,
+            ..PASS
+        };
+        assert_eq!(plan(&h, &trust).unwrap().stream.fps, 120);
+        trust.max_fps = Some(90.0);
+        assert_eq!(plan(&h, &trust).unwrap().stream.fps, 90);
         // Absent displayMaxFrameRate is the legacy 60.
         h.display_max_frame_rate = None;
         let p = plan(&h, &PASS).unwrap();

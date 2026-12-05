@@ -113,6 +113,11 @@ enum Cmd {
         /// when its decoder advertises more (never above either).
         #[arg(long)]
         max_fps: Option<f32>,
+        /// Stream up to the receiver's panel rate even where its decoder
+        /// promises less (the iPad app says 60 for H.264, and decodes 120)
+        /// [default: off, or the config file's `panel-rate = true`].
+        #[arg(long)]
+        panel_rate: bool,
         /// Output scale: `passthrough` (the receiver's own scale), `mac`
         /// (2 for Retina-class panels, else 1, like the Mac sender) or a
         /// number [default: passthrough, or the config file's].
@@ -385,6 +390,7 @@ fn real_main() -> Result<i32> {
             name,
             bitrate_mbps,
             max_fps,
+            panel_rate,
             scale,
             threads,
             encoder,
@@ -438,6 +444,7 @@ fn real_main() -> Result<i32> {
                         desktop: desktop::DesktopOptions {
                             scale: eff.scale.unwrap_or_default(),
                             max_fps: max_fps.or(config.max_fps),
+                            panel_rate: panel_rate || config.panel_rate.unwrap_or(false),
                         },
                         threads: dev::threads_or_all(threads),
                         encoder: encoder.or(config.encoder).unwrap_or(encoder::Backend::Auto),

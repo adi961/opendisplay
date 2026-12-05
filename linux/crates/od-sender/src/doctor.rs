@@ -253,8 +253,9 @@ fn config_report(explicit: Option<&Path>) -> bool {
                 println!("  to {}", opt(c.to.clone()));
                 println!("  {}", layer_line(&c.defaults));
                 println!(
-                    "  max-fps {}, encoder {}, cursor {}, capture {}, gpu-capture {}",
+                    "  max-fps {}, panel-rate {}, encoder {}, cursor {}, capture {}, gpu-capture {}",
                     opt(c.max_fps.map(|f| f.to_string())),
+                    opt(c.panel_rate.map(|p| p.to_string())),
                     opt(c.encoder.map(|e| format!("{e:?}"))),
                     opt(c.cursor.map(|m| format!("{m:?}").to_lowercase())),
                     opt(c.capture.map(|m| format!("{m:?}").to_lowercase())),

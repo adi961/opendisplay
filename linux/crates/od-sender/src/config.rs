@@ -10,6 +10,7 @@
 //! scale = "passthrough"       # or "mac", or a number
 //! bitrate-mbps = 20
 //! max-fps = 60
+//! panel-rate = true          # up to the panel's rate whatever the decoder says
 //! encoder = "auto"            # auto | v4l2m2m | vaapi | x264 | openh264
 //! cursor = "auto"            # auto | video | off; true = auto, false = off
 //! capture = "auto"           # auto | ext | wlr (auto: wlr on Hyprland < 0.57)
@@ -90,6 +91,7 @@ struct RawConfig {
     scale: Option<ScaleValue>,
     bitrate_mbps: Option<f32>,
     max_fps: Option<f32>,
+    panel_rate: Option<bool>,
     encoder: Option<String>,
     cursor: Option<CursorValue>,
     capture: Option<String>,
@@ -127,6 +129,8 @@ impl Layer {
 pub struct Config {
     pub to: Option<String>,
     pub max_fps: Option<f32>,
+    /// Stream up to the panel's rate (`--panel-rate`).
+    pub panel_rate: Option<bool>,
     pub encoder: Option<encoder::Backend>,
     pub capture: Option<CaptureChoice>,
     /// Capture into GPU buffers for an encoder that reads them (default:
@@ -178,6 +182,7 @@ impl Config {
         Ok(Config {
             to: raw.to,
             max_fps: raw.max_fps,
+            panel_rate: raw.panel_rate,
             encoder: raw
                 .encoder
                 .map(|e| encoder::Backend::from_str(&e, true).map_err(|m| anyhow!("encoder: {m}")))
@@ -253,6 +258,7 @@ mod tests {
         cursor = false
         capture = "wlr"
         gpu-capture = false
+        panel-rate = true
         tailscale = false
 
         [receiver."3F2A9C1E-AAAA"]
@@ -273,6 +279,7 @@ mod tests {
         assert_eq!(c.capture, Some(CaptureChoice::Wlr));
         assert_eq!(c.tailscale, Some(false));
         assert_eq!(c.gpu_capture, Some(false));
+        assert_eq!(c.panel_rate, Some(true));
         assert!(Config::parse("tailscale = \"no\"").is_err());
         assert!(Config::parse("capture = \"dmabuf\"").is_err());
         assert_eq!(c.cursor, Some(CursorMode::Off));

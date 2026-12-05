@@ -203,6 +203,7 @@ Useful `run` options:
 | `--scale` | `passthrough` | `passthrough` (the receiver's own, 3 on most iPhones), `mac` (2 for Retina-class screens, else 1, like the Mac sender) or a number. GNOME and Hyprland round to a scale they support (GNOME: an iPhone's 3 becomes 2; Hyprland: a Pixel's 2.625 becomes 2.667). If text is too small, try a larger number |
 | `--bitrate-mbps` | by the link | Video bitrate. Unset: 20 over the network; over a USB cable 4/3 Mbit per frame (80 at 60 fps, 160 at 120) |
 | `--max-fps` | 60 | Frame-rate cap; above 60 only when the receiver's decoder advertises it, and never above its panel rate |
+| `--panel-rate` | off | Stream up to the receiver's panel rate even where its decoder promises less (config: `panel-rate = true`). The iPad app announces 60 fps for H.264 and decodes 120; a stream faster than H.264 level 5.2 allows is marked 5.2 |
 | `--encoder` | `auto` | `auto`, `v4l2m2m`, `vaapi`, `x264` or `openh264` |
 | `--no-gpu-capture` | off | Capture into memory also for VA-API (config: `gpu-capture = false`). Slower; for a desktop whose pictures come out wrong when captured into GPU buffers |
 | `--cursor` | `auto` | `auto`, `video` (always paint the cursor into the video) or `off`; `--no-cursor` is `off`. `auto` sends the cursor separately when the receiver and desktop support it, which today means never on Hyprland |
