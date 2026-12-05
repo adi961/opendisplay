@@ -68,8 +68,8 @@ impl Drop for YuvFrame {
 pub(super) fn new_video(format: Pixel, width: u32, height: u32) -> ff::frame::Video {
     let mut v = ff::frame::Video::new(format, width, height);
     v.set_color_space(color::Space::BT709);
-    v.set_color_primaries(color::Primaries::BT709);
-    v.set_color_transfer_characteristic(color::TransferCharacteristic::IEC61966_2_1);
+    v.set_color_primaries(color::Primaries::Unspecified);
+    v.set_color_transfer_characteristic(color::TransferCharacteristic::Unspecified);
     v.set_color_range(color::Range::MPEG);
     v
 }

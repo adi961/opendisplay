@@ -298,10 +298,13 @@ mod tests {
         let mut v = ff::frame::Video::empty();
         dec.receive_frame(&mut v).unwrap();
         assert_eq!(v.format(), ff::format::Pixel::YUV420P);
-        // What Apple's receivers read: sRGB's transfer, not BT.709's.
+        // The VUI names the matrix only: the receiver shows the values on
+        // its panel as they are, as a Linux desktop does.
+        assert_eq!(v.color_space(), ff::util::color::Space::BT709);
+        assert_eq!(v.color_primaries(), ff::util::color::Primaries::Unspecified);
         assert_eq!(
             v.color_transfer_characteristic(),
-            ff::util::color::TransferCharacteristic::IEC61966_2_1
+            ff::util::color::TransferCharacteristic::Unspecified
         );
         let at =
             |plane: usize, x: u32, y: u32| v.data(plane)[y as usize * v.stride(plane) + x as usize];
