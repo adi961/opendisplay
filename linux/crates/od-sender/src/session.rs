@@ -50,9 +50,28 @@ fn cursor_separately(mode: CursorMode, backend_can: bool, receiver_offers: bool)
     mode == CursorMode::Auto && backend_can && receiver_offers
 }
 
+/// Megabits per frame over a USB cable: 80 Mbit/s at 60 fps, 160 at 120.
+/// The cable has the room for it; the old Linux fork ran at this rate.
+const CABLE_MBIT_PER_FRAME: f32 = 4.0 / 3.0;
+/// The bitrate over the network, where the link is the limit.
+const NETWORK_MBPS: f32 = 20.0;
+
+/// The bitrate when none is set: by the link to the receiver and the
+/// stream's frame rate.
+fn auto_bitrate_mbps(cable: bool, fps: u32) -> f32 {
+    if cable {
+        CABLE_MBIT_PER_FRAME * fps as f32
+    } else {
+        NETWORK_MBPS
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct RunOptions {
-    pub bitrate_mbps: f32,
+    /// `None`: chosen by the link ([`auto_bitrate_mbps`]).
+    pub bitrate_mbps: Option<f32>,
+    /// The receiver is on a USB cable (usbmuxd), not on the network.
+    pub cable: bool,
     /// Output scale policy and frame-rate cap for [`desktop::plan`].
     pub desktop: DesktopOptions,
     pub threads: u16,
@@ -94,7 +113,7 @@ impl RunOptions {
         RunOptions {
             position: eff.position.unwrap_or(self.position),
             workspace: eff.workspace.or_else(|| self.workspace.clone()),
-            bitrate_mbps: eff.bitrate_mbps.unwrap_or(self.bitrate_mbps),
+            bitrate_mbps: eff.bitrate_mbps.or(self.bitrate_mbps),
             desktop: DesktopOptions {
                 scale: eff.scale.unwrap_or(self.desktop.scale),
                 ..self.desktop
@@ -479,9 +498,12 @@ fn build(
         }
         None => backend.open(&target.spec)?,
     };
+    let bitrate_mbps = opts
+        .bitrate_mbps
+        .unwrap_or_else(|| auto_bitrate_mbps(opts.cable, target.plan.stream.fps));
     let mut pipe = EncodePipeline::start(EncoderSettings {
         backend: opts.encoder,
-        bitrate_bps: (opts.bitrate_mbps * 1e6) as u32,
+        bitrate_bps: (bitrate_mbps * 1e6) as u32,
         max_fps: target.plan.stream.fps as f32,
         threads: opts.threads,
     })?;
@@ -1404,9 +1426,18 @@ mod tests {
         assert_ne!(output_name(Some("a b c1")), output_name(Some("a b c2")));
     }
 
+    #[test]
+    fn the_bitrate_follows_the_link_when_none_is_set() {
+        assert_eq!(auto_bitrate_mbps(true, 60), 80.0);
+        assert_eq!(auto_bitrate_mbps(true, 120), 160.0);
+        assert_eq!(auto_bitrate_mbps(false, 60), 20.0);
+        assert_eq!(auto_bitrate_mbps(false, 120), 20.0);
+    }
+
     fn opts() -> RunOptions {
         RunOptions {
-            bitrate_mbps: 20.0,
+            bitrate_mbps: None,
+            cable: false,
             desktop: DesktopOptions::default(),
             threads: 1,
             encoder: crate::encoder::Backend::Auto,
@@ -1905,7 +1936,7 @@ mod tests {
         let r = base.for_receiver(&[hello.id.as_deref(), Some("test"), Some("iPhone")]);
         assert_eq!(r.position, Position::AutoLeft);
         assert_eq!(r.desktop.scale, crate::desktop::ScalePolicy::Fixed(2.0));
-        assert_eq!(r.bitrate_mbps, 8.0, "the command line wins");
+        assert_eq!(r.bitrate_mbps, Some(8.0), "the command line wins");
         let t = target(&hello, &r).unwrap();
         assert_eq!((t.spec.scale, t.spec.position), (2.0, Position::AutoLeft));
         // Another receiver gets the options as they were.

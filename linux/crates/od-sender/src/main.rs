@@ -104,7 +104,8 @@ enum Cmd {
         /// Only accept a discovered receiver whose name contains this (same as `--to <name>`).
         #[arg(long, hide = true, conflicts_with_all = ["to", "connect"])]
         name: Option<String>,
-        /// Target bitrate [default: 20, or the config file's].
+        /// Target bitrate [default: the config file's, or by the link: 20
+        /// over the network; over a USB cable 80 at 60 fps, 160 at 120].
         #[arg(long)]
         bitrate_mbps: Option<f32>,
         /// Frame-rate cap; default: 60, or up to the receiver's panel rate
@@ -420,11 +421,13 @@ fn real_main() -> Result<i32> {
                     usb,
                 )
                 .await?;
+                let cable = matches!(receiver.endpoint, session::Endpoint::Usb(_));
                 session::run(
                     receiver.endpoint,
                     backend.as_mut(),
                     session::RunOptions {
-                        bitrate_mbps: eff.bitrate_mbps.unwrap_or(20.0),
+                        bitrate_mbps: eff.bitrate_mbps,
+                        cable,
                         desktop: desktop::DesktopOptions {
                             scale: eff.scale.unwrap_or_default(),
                             max_fps: max_fps.or(config.max_fps),

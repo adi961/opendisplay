@@ -227,7 +227,8 @@ pub fn builtin() -> Layer {
     Layer {
         position: Some(Position::AutoRight),
         scale: Some(ScalePolicy::Passthrough),
-        bitrate_mbps: Some(20.0),
+        // Chosen by the link when nothing sets it (session::auto_bitrate_mbps).
+        bitrate_mbps: None,
         workspace: None,
     }
 }
